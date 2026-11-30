@@ -490,13 +490,25 @@ const i18n = {
     noPermission: "❌ 你沒有權限操作此群組設定",
     invalidIndustry: "❌ 無效的行業別",
     invalidUserId: "❌ userId 格式不正確",
+    bindOk:
+      "✅ 已綁定授權者：{name}\n" +
+      "翻譯語言可由管理員在後台設定；\n" +
+      "也可以在群組輸入「!設定」自行選擇。",
+    bindAlready: "ℹ️ 此群組已綁定授權者：{name}",
     groupBlocked:
       "⚠️ 此群組先前已停用翻譯服務，目前無法使用。\n" +
       "若需重新啟用，請聯繫管理員解除後再試。",
     voiceTooLong: "⚠️ 語音訊息超過 {sec} 秒，未進行翻譯。請分段錄製。",
+    /*
+      先引導到 !綁定 而不是 !設定。
+
+      !設定 會 push 一張 Flex 選單，而 LINE 是按「收訊人數」計費的，
+      14 人的群組跳一次選單就扣 14 則額度。!綁定 只回一行文字（reply 不計費），
+      綁定完成後語言可以在後台設定，整個流程 0 則額度。
+    */
     joinHint:
       "👋 翻譯機器人已加入。\n" +
-      "請由邀請我進群的人輸入「!設定」來選擇要翻譯的語言。"
+      "請由邀請我進群的人輸入「!綁定」完成授權。"
   }
 };
 
@@ -2983,7 +2995,20 @@ async function sendImagesToGroup(gid, dateStr) {
   return success;
 }
 
-async function sendMenu(gid, retry = 0) {
+/*
+  有 replyToken 就用 reply，沒有才 push。
+
+  LINE 的訊息額度是按「收訊人數」算的，不是按請求數 —— 官方文件的例子是
+  「送到 5 人的聊天室算 5 則」。所以在 14 人的工廠群組 push 一張選單
+  會扣掉 14 則額度，而 reply 完全不計費。
+
+  !設定 和 join 事件都拿得到 replyToken，走 reply 就是 0 成本。
+  後台那支手動發選單的 API 沒有 token，仍然只能 push。
+
+  重試時刻意不帶 replyToken：reply token 是一次性的、而且有時效，
+  等了 10 秒以上再用多半已經失效，只會白白再失敗一次。
+*/
+async function sendMenu(gid, { replyToken = null, retry = 0 } = {}) {
   const langItems = Object.entries(SUPPORTED_LANGS)
     .filter(([code]) => code !== "zh-TW")
     .map(([code, label]) => ({ code, label, icon: LANG_ICONS[code] || "" }));
@@ -3069,13 +3094,25 @@ async function sendMenu(gid, retry = 0) {
     }
   };
 
+  if (replyToken) {
+    try {
+      await client.replyMessage(replyToken, msg);
+      return;
+    } catch (e) {
+      console.error(
+        "sendMenu reply 失敗，改用 push（會計入額度）：",
+        e.response?.data || e.message
+      );
+    }
+  }
+
   try {
     await client.pushMessage(gid, msg);
   } catch (e) {
     console.error("sendMenu 失敗:", e.response?.data || e.message);
     if (e.response?.status === 429 && retry < 3) {
       await new Promise(r => setTimeout(r, (retry + 1) * 10000));
-      return sendMenu(gid, retry + 1);
+      return sendMenu(gid, { retry: retry + 1 });
     }
   }
 }
@@ -4209,7 +4246,7 @@ async function handleEvent(event) {
     }
 
     if (JOIN_MESSAGE_MODE === "menu") {
-      await sendMenu(gid);
+      await sendMenu(gid, { replyToken });
     } else if (JOIN_MESSAGE_MODE === "hint") {
       await safeReplyOrPush(replyToken, gid, i18n["zh-TW"].joinHint);
     }
@@ -4361,6 +4398,42 @@ async function handleEvent(event) {
   if (event.type === "message" && event.message?.type === "text" && gid && uid) {
     const rawText = event.message.text || "";
 
+    /*
+      !綁定 —— 只把群組綁到授權者身上，不發選單。
+
+      !設定 會送一張 Flex 選單，而 LINE 是按收訊人數計費的，
+      14 人的群組跳一次選單就扣 14 則額度。但多數時候真正需要的只是「綁定」：
+      額度要算到正確的訂閱者身上、群組要出現在後台，語言在後台設定就好。
+
+      這支指令只回一行文字，而且走 replyToken —— 官方文件明載 reply 不計費，
+      所以整個綁定流程是 0 則額度。
+
+      不做 isAuthorizedOperator 檢查：這支指令存在的目的就是「還沒有人綁定時
+      讓第一個人綁上去」，檢查授權者等於永遠不可能綁定。真正的限制在
+      ensureInviterIfMissing 裡（封鎖群組、maxGroups 上限都會擋）。
+    */
+    if (rawText.trim() === "!綁定") {
+      const ensureRes = await ensureInviterIfMissing(gid, uid);
+
+      if (!ensureRes.ok) {
+        await safeReplyOrPush(replyToken, gid, ensureRes.message);
+        return null;
+      }
+
+      const boundTo = ensureRes.inviter;
+      const name = (await getGroupMemberDisplayName(gid, boundTo)) || boundTo;
+      const template = ensureRes.alreadyBound
+        ? i18n["zh-TW"].bindAlready
+        : i18n["zh-TW"].bindOk;
+
+      console.log(
+        ensureRes.alreadyBound ? "🔗 查詢綁定：" : "🔗 完成綁定：",
+        { gid, inviter: boundTo }
+      );
+      await safeReplyOrPush(replyToken, gid, template.replace("{name}", name));
+      return null;
+    }
+
     if (rawText.trim() === "!設定") {
       const ensureRes = await ensureInviterIfMissing(gid, uid);
       if (!ensureRes.ok) {
@@ -4380,7 +4453,7 @@ async function handleEvent(event) {
         return null;
       }
 
-      await sendMenu(gid);
+      await sendMenu(gid, { replyToken });
       return null;
     }
 

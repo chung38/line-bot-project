@@ -227,7 +227,8 @@ function renderGroups() {
 
           一、還沒綁定。LINE 的 join 事件不會告訴機器人是誰邀請它的
               （官方 SDK 的 Group 型別註明 userId「只有訊息事件才有」），
-              所以授權者只能等群組內有人執行 !設定 或按設定選單時才記得到。
+              所以授權者只能等群組內有人執行 !綁定、!設定 或按設定選單時才記得到。
+              （!綁定 只回一行文字不計額度，!設定 會送選單、按群組人數計費）
               顯示「未設定」會讓人以為是系統壞了，其實是還沒有人做設定。
 
           二、綁定了但查不到名字。多半是那個人已經退出群組，
@@ -241,7 +242,7 @@ function renderGroups() {
               ? escapeHtml(item.inviterName)
               : item.inviter
                 ? `<span class="muted" title="授權ID 仍然有效，額度照算在這個人身上">查不到名稱（可能已退出群組）</span>`
-                : `<span class="muted" title="LINE 不會告知是誰把機器人加入群組，只能等群組內有人執行 !設定 時才綁定">尚未綁定 — 等群組內有人執行 !設定</span>`
+                : `<span class="muted" title="LINE 不會告知是誰把機器人加入群組，只能等群組內有人執行 !綁定 時才記錄得到">尚未綁定 — 等群組內有人執行 !綁定</span>`
           }</div>
         </div>
 
