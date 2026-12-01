@@ -4818,10 +4818,23 @@ function mergeSameSubjectSameDay(group) {
   });
 }
 
-/** 區間（返鄉 8/24–8/31）的結束日，用來補在事項後面 */
+/**
+ * 有第二個日期的那一筆，連同它是哪一種。
+ *
+ * 兩個日期有兩種截然不同的意思，顯示方式不能一樣：
+ *   區間　　「請假 3/1-3/5」　　→ 從頭到尾都是　→「至 3/5」
+ *   二擇一　「12/22或12/23出境」→ 只會發生一天　→「或 12/23」
+ * 用「至」去講二擇一，會變成「12/22 到 12/23 都在出境」，意思就錯了。
+ *
+ * 判斷依據是 dateText —— 提示詞要求保留原文的寫法，二擇一會帶著「或」。
+ */
 function spanOf(list) {
   const ranged = list.find(it => it.endDate && it.endDate !== it.startDate);
-  return ranged ? ranged.endDate : null;
+  if (!ranged) return null;
+  return {
+    endDate: ranged.endDate,
+    alternative: /或|、/.test(ranged.dateText || "")
+  };
 }
 
 /**
@@ -4882,7 +4895,7 @@ function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = t
     for (const entry of mergeSameSubjectSameDay(group)) {
       // 結束日不帶年份 —— 上面的日期行已經寫了
       const span = entry.span
-        ? `至 ${formatDateHead(entry.span, null, false).replace(/（.）$/, "")}`
+        ? `${entry.span.alternative ? "或" : "至"} ${formatDateHead(entry.span.endDate, null, false).replace(/（.）$/, "")}`
         : "";
 
       const label = showCategory && entry.label ? `${FIELD_GAP}${entry.label}` : "";
@@ -4984,7 +4997,7 @@ function buildPersonDigest(items, todayYMD) {
 
       for (const entry of mergeSameSubjectSameDay(dayItems)) {
         const span = entry.span
-          ? `至 ${formatDateHead(entry.span, null, false).replace(/（.）$/, "")}`
+          ? `${entry.span.alternative ? "或" : "至"} ${formatDateHead(entry.span.endDate, null, false).replace(/（.）$/, "")}`
           : "";
         const label = entry.label ? `${FIELD_GAP}${entry.label}` : "";
         const details = entry.details.map(d => {
