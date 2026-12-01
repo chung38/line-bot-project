@@ -4632,7 +4632,7 @@ function buildWeeklyDigest(items, todayYMD, soonDays) {
  * 跟週五那份資料完全相同（都是「全部未過期」），差別只在排法。
  * 依日期排適合當行動清單，依分類排適合盤點「開票期限還有哪幾筆沒處理」。
  */
-function buildMonthlyDigest(items, todayYMD) {
+function buildMonthlyDigest(items, todayYMD, title = "📋 月底行程總覽") {
   const list = [...items.values()];
   if (list.length === 0) return null;
   const thisYear = Number(String(todayYMD || "").slice(0, 4)) || null;
@@ -4647,7 +4647,7 @@ function buildMonthlyDigest(items, todayYMD) {
   const ordered = SCHEDULE_CATEGORIES.filter(c => byCategory.has(c));
   for (const c of byCategory.keys()) if (!ordered.includes(c)) ordered.push(c);
 
-  const lines = [`📋 月底行程總覽　共 ${list.length} 筆`];
+  const lines = [`${title}　共 ${list.length} 筆`];
   for (const cat of ordered) {
     lines.push("", `【${cat}】`);
     byCategory.get(cat).sort(sortByStart).forEach(it => lines.push(formatScheduleLine(it, thisYear)));
@@ -4982,6 +4982,40 @@ async function maybeSendDigest(gid, replyToken) {
 }
 
 /**
+ * !彙整 —— 不等週五，當下就列出來。
+ *
+ * 刻意不更新 lastWeeklyKey / lastMonthlyKey：手動查看不應該把當期的
+ * 自動彙整吃掉。禮拜三打了 !彙整，禮拜五那份還是要照常送出。
+ *
+ * 沒有任何記錄時也要回一句話。使用者是自己打指令來的，
+ * 一片安靜會被當成機器人壞了 —— 這跟「別人亂按不要有反應」是兩回事。
+ */
+async function sendDigestOnDemand({ gid, replyToken, byCategory }) {
+  const st = getScheduleState(gid);
+  const todayYMD = taipeiYMD();
+
+  const [kept, dropped] = pruneExpired(Object.fromEntries(st.items), todayYMD);
+  if (dropped) {
+    st.items = kept;
+    await persistSchedule(gid);
+  }
+
+  const total = st.items.size;
+  if (!total) {
+    await sendDigestReply(replyToken, gid, "目前沒有記錄到任何行程。");
+    return null;
+  }
+
+  const body = byCategory
+    ? buildMonthlyDigest(st.items, todayYMD, "📋 行程彙整（依分類）")
+    : buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS);
+
+  await sendDigestReply(replyToken, gid, clampDigest(body, total));
+  console.log("📋 手動彙整：", gid, `${total} 筆`, byCategory ? "依分類" : "依日期");
+  return null;
+}
+
+/**
  * 行程群組的訊息入口。
  *
  * 順序是「先記錄、後彙整」—— 這樣使用者在週五下午貼的那則，
@@ -5281,6 +5315,23 @@ async function handleEvent(event) {
         await client.pushMessage(gid, { type: "text", text: i18n["zh-TW"].propagandaNotFound });
       }
       return null;
+    }
+
+    /*
+      !彙整 —— 手動提早列出行程，!彙整 分類 則依事項類型分組。
+
+      只在行程群組有效，其他群組保持安靜（跟其他指令在錯的場合一樣），
+      而且必須排在下面那行「! 開頭就 return」之前 —— 排在後面的話
+      指令會被那行吃掉，永遠進不到這裡。
+    */
+    const digestCmd = rawText.trim().match(/^!彙整\s*(分類)?$/);
+    if (digestCmd) {
+      if (!isScheduleGroup(gid)) return null;
+      return sendDigestOnDemand({
+        gid,
+        replyToken,
+        byCategory: Boolean(digestCmd[1])
+      });
     }
 
     if (rawText.trim().startsWith("!")) return null;
