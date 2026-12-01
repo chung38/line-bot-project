@@ -4731,6 +4731,11 @@ function sortByStart(a, b) {
   在直式畫面被折斷；「2/7（日）　聚隆-鄧順　期滿」是 13，沒有被折。
   所以臨界值在 13～14 之間，取 13。
 
+  但這個門檻不是「絕對不能超過」，而是「超過才把細節折到下一行」。
+  折行會讓一筆資料拆成兩行，清單變得又長又碎 —— 使用者寧可整行擠一點、
+  必要時自己把手機字體調小，也不要一筆被拆成兩行。所以門檻刻意放寬到 18，
+  讓「聚隆-黎青松 出境 CI791 0815-1035」（16）這種完整的一行留得住。
+
   這個數字會隨手機和字級變動，所以做成環境變數 —— 換手機或改字體大小時
   不用改程式，調 DIGEST_LINE_WIDTH 就好。
 
@@ -4738,7 +4743,16 @@ function sortByStart(a, b) {
   「BR397 0915-1135」掉到下一行頂格，整個清單的欄位就斷掉。
   所以排版前先量寬度，自己決定在哪裡斷。
 */
-const DIGEST_LINE_WIDTH = Number(process.env.DIGEST_LINE_WIDTH ?? 13);
+const DIGEST_LINE_WIDTH = Number(process.env.DIGEST_LINE_WIDTH ?? 18);
+
+/*
+  欄位之間用半形空格，不用全形。
+
+  全形空格每個就是一個字寬，一行有三個欄位就先吃掉三個字 ——
+  而那三個字正是讓「出境 CI791 0815-1035」留不住、被折到下一行的原因。
+  半形空格夠分隔，省下來的寬度拿去放真正的內容。
+*/
+const FIELD_GAP = " ";
 
 function displayWidth(text = "") {
   let n = 0;
@@ -4823,8 +4837,8 @@ function pushWrappedLine(out, base, extras) {
 
   for (const extra of extras) {
     if (!extra) continue;
-    if (displayWidth(line + "　" + extra) <= DIGEST_LINE_WIDTH && !overflow.length) {
-      line += "　" + extra;
+    if (displayWidth(line + FIELD_GAP + extra) <= DIGEST_LINE_WIDTH && !overflow.length) {
+      line += FIELD_GAP + extra;
     } else {
       overflow.push(extra);
     }
@@ -4871,14 +4885,16 @@ function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = t
         ? `至 ${formatDateHead(entry.span, null, false).replace(/（.）$/, "")}`
         : "";
 
-      const label = showCategory && entry.label ? `　${entry.label}` : "";
+      const label = showCategory && entry.label ? `${FIELD_GAP}${entry.label}` : "";
       const details = entry.details.map(d => {
         // 一筆裡有好幾個細節時要標出是哪一項的，否則看不出對應關係
         const prefix = entry.details.length > 1 && d.cat ? `${d.cat}：` : "";
         return `${prefix}${d.detail}`;
       });
 
-      pushWrappedLine(out, `・${entry.subject}${label}`, [span, ...details]);
+      // 不加項目符號：日期行有「（三）」而事項行以公司名開頭，本來就分得出來，
+      // 而黑點要佔掉一個字寬，正好是細節能不能留在同一行的差距
+      pushWrappedLine(out, `${entry.subject}${label}`, [span, ...details]);
     }
   }
 }
@@ -4970,7 +4986,7 @@ function buildPersonDigest(items, todayYMD) {
         const span = entry.span
           ? `至 ${formatDateHead(entry.span, null, false).replace(/（.）$/, "")}`
           : "";
-        const label = entry.label ? `　${entry.label}` : "";
+        const label = entry.label ? `${FIELD_GAP}${entry.label}` : "";
         const details = entry.details.map(d => {
           const prefix = entry.details.length > 1 && d.cat ? `${d.cat}：` : "";
           return `${prefix}${d.detail}`;
