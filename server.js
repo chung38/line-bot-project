@@ -4418,9 +4418,18 @@ function looksLikeScheduleMessage(text = "") {
   一則訊息寫了兩張機票卻只剩一筆。來回票是常態不是特例，所以拆成 去程／回程。
 */
 const SCHEDULE_CATEGORIES = [
-  "承接", "驗證", "開票期限", "去程", "回程", "班機", "出境", "返鄉",
-  "轉出到期", "結算", "滿年資", "體檢", "居留證", "其他"
+  "承接", "驗證", "開票期限", "出境", "入境", "班機", "返鄉",
+  "期滿", "轉出到期", "結算", "滿年資", "體檢", "居留證", "失聯", "其他"
 ];
+
+/*
+  這三類講的是同一件事 —— 一趟航班。
+
+  同一個人、同一天、同屬這個家族的紀錄只能有一筆：一開始看不出方向被記成
+  「班機」，後來的訊息補上方向變成「入境」，鍵不同就會變成同一班飛機列兩次。
+  （實際發生過：裴文雄 2027/1/10 CI792 在彙整裡出現兩行。）
+*/
+const FLIGHT_CATEGORIES = new Set(["出境", "入境", "班機"]);
 
 function buildScheduleExtractPrompt(todayYMD) {
   return `你是台灣人力仲介公司的行程記錄助理。從 LINE 群組訊息中抽出「未來要做的事」。
@@ -4437,12 +4446,17 @@ function buildScheduleExtractPrompt(todayYMD) {
 company   公司／工廠名稱，例如 聚隆、美傢、欽大、日大、善德。訊息沒提到就留空字串。
 person    移工姓名，用訊息裡出現的寫法（中文姓名優先）。沒有就留空字串。
 category  必須是以下其中之一：${SCHEDULE_CATEGORIES.join("、")}
-          同一則訊息出現兩張機票時（來回票），較早的那張是「去程」、較晚的是「回程」，
-          不要兩張都標成「班機」。只有一張、又看不出方向時才用「班機」。
+          航班的方向一定要判斷出來：
+            出境 = 離開台灣的班機（返鄉的去程，或單程的最終離境）
+            入境 = 回台灣的班機（返鄉的回程）
+          同一則訊息出現兩張機票時，較早的是「出境」、較晚的是「入境」，
+          不要兩張都標成「班機」。真的看不出方向時才用「班機」。
 startDate 開始日期。單一日期時與 endDate 相同。
 endDate   結束日期。
 dateText  給人看的原始日期寫法，保留訊息中的表達方式。
-detail    10 個字以內的事項描述。
+detail    事項描述，30 個字以內。
+          航班一定要寫出「班機號 + 起降時間」，例如「CI791 0815-1035」。
+          班機號和時間就在原訊息裡，不要省略 —— 這是實際要用到的資訊。
 
 # 日期規則
 ・民國年要換算：114年=2025、115年=2026、116年=2027。
@@ -4467,9 +4481,12 @@ detail    10 個字以內的事項描述。
 
 # 範例
 訊息「聚隆-那塔朋　機票+接送:18100　10/16 CI831 0925-1210　11/08 CI834 1055-1525　開票期限:10/12 1200」
-→ 三筆：去程 10/16（CI831）、回程 11/08（CI834）、開票期限 10/12。
-  18100 是金額、0925-1210 是航班時間，都不是日期。
-  兩張機票一定要分成「去程」和「回程」，不可以都標成「班機」。
+→ 三筆：
+    出境 10/16，detail「CI831 0925-1210」
+    入境 11/08，detail「CI834 1055-1525」
+    開票期限 10/12
+  18100 是金額，不是日期。0925-1210 是航班時間，不是日期，但要寫進 detail。
+  兩張機票一定要分成「出境」和「入境」。
 
 訊息「聚隆黎青松 2026-12-24 滿12年，要出境　預計工作到12/18　12/21結算　12/22或12/23班機出境」
 → 四筆：滿年資 12/24、其他(工作到) 12/18、結算 12/21、出境 12/22–12/23。
@@ -4535,7 +4552,7 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     startDate,
     endDate,
     dateText: String(item.dateText || "").trim().slice(0, 40) || formatDisplayDate(startDate),
-    detail: String(item.detail || "").trim().slice(0, 60),
+    detail: String(item.detail || "").trim().slice(0, 80),
     sourceText: String(sourceText || "").slice(0, 500),
     messageId: messageId || null,
     updatedAt: Date.now()
@@ -4545,6 +4562,71 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
 /** 去重的鍵：同一個人的同一類事項，新的蓋掉舊的 */
 function scheduleItemKey(item) {
   return `${item.company}|${item.person}|${item.category}`;
+}
+
+/**
+ * 已存資料裡的重複航班清一次。
+ *
+ * dropDuplicateFlights 只在有新航班寫入時才會觸發，所以在那之前就已經
+ * 存進去的重複（例如同一班飛機先記成「班機」、後來又記成「入境」）
+ * 會一直留著，每週都被列出來。載入時掃一次把它們併掉。
+ *
+ * 留哪一筆：有方向的（出境／入境）優先於方向不明的「班機」，
+ * 都有方向時留比較晚更新的。
+ */
+function mergeExistingFlightDuplicates(items) {
+  const groups = new Map();
+
+  for (const [k, v] of items) {
+    if (!FLIGHT_CATEGORIES.has(v?.category)) continue;
+    const g = `${v.company}|${v.person}|${v.startDate}`;
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push([k, v]);
+  }
+
+  let removed = 0;
+  for (const entries of groups.values()) {
+    if (entries.length < 2) continue;
+
+    entries.sort(([, a], [, b]) => {
+      const aDir = a.category !== "班機" ? 1 : 0;
+      const bDir = b.category !== "班機" ? 1 : 0;
+      if (aDir !== bDir) return bDir - aDir;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+
+    for (const [k] of entries.slice(1)) {
+      items.delete(k);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+/**
+ * 存入新的航班前，清掉同一個人、同一天、同屬航班類的舊紀錄。
+ *
+ * 鍵帶著類型，所以「班機」和「入境」是兩個不同的鍵 —— 一班飛機先被記成
+ * 沒有方向的「班機」，之後的訊息補上方向記成「入境」，就會在彙整裡列兩次。
+ * 同一個人同一天不會有兩班不同方向的飛機，所以用日期判定是安全的。
+ */
+function dropDuplicateFlights(items, incoming) {
+  if (!FLIGHT_CATEGORIES.has(incoming.category)) return 0;
+
+  const incomingKey = scheduleItemKey(incoming);
+  let removed = 0;
+
+  for (const [k, v] of items) {
+    if (k === incomingKey) continue;
+    if (v.company === incoming.company &&
+        v.person === incoming.person &&
+        v.startDate === incoming.startDate &&
+        FLIGHT_CATEGORIES.has(v.category)) {
+      items.delete(k);
+      removed++;
+    }
+  }
+  return removed;
 }
 
 /* ── 儲存 ──────────────────────────────────────────────────
@@ -4597,8 +4679,17 @@ function formatScheduleLine(item, currentYear = null) {
     : (item.dateText
         ? `${yearPrefix}${item.dateText}`
         : `${formatDisplayDate(item.startDate, currentYear)}–${formatDisplayDate(item.endDate, currentYear)}`);
-  const detail = item.detail ? `　${item.detail}` : "";
-  return `　${date}　${formatSubject(item)}${detail}`;
+  /*
+    類型要顯示出來。少了它，來回機票在依日期排的清單裡長得一模一樣
+    （「善德-裴文雄　CI791」「善德-裴文雄　CI792」），看不出哪張是出境哪張是入境。
+
+    「其他」沒有資訊量就不印；detail 已經含有類型字樣時也不重複印，
+    避免「期滿　期滿」這種。
+  */
+  const parts = [date, formatSubject(item)];
+  if (item.category && item.category !== "其他") parts.push(item.category);
+  if (item.detail && !item.detail.includes(item.category)) parts.push(item.detail);
+  return "　" + parts.join("　");
 }
 
 function sortByStart(a, b) {
@@ -4781,16 +4872,25 @@ async function loadGroupSchedules() {
     只補 null。本來就有值的不要動，否則每次重新部署都會把
     真正待發的那一期抹掉。
   */
+  let mergedTotal = 0;
+
   snapshot.forEach(doc => {
     const d = doc.data() || {};
+    const items = new Map(Object.entries(d.items || {}));
+    mergedTotal += mergeExistingFlightDuplicates(items);
+
     groupSchedules.set(doc.id, {
-      items: new Map(Object.entries(d.items || {})),
+      items,
       lastWeeklyKey: d.lastWeeklyKey || lastPassedWeekly(now, DIGEST_WEEKLY_DOW, DIGEST_HOUR),
       lastMonthlyKey: d.lastMonthlyKey || lastPassedMonthly(now, DIGEST_HOUR).key,
       mode: d.mode || "auto"
     });
   });
+
   console.log(`✅ 已載入 ${groupSchedules.size} 個群組的行程記錄`);
+  if (mergedTotal) {
+    console.log(`🔀 載入時合併了 ${mergedTotal} 筆重複航班`);
+  }
 }
 
 function getScheduleState(gid) {
@@ -4920,6 +5020,9 @@ async function recordScheduleFromMessage(gid, text, messageId) {
       console.warn("⚠️ 同一則訊息有重複的行程鍵，改以日期區分：", key);
     }
     seenInThisMessage.add(key);
+
+    const merged = dropDuplicateFlights(st.items, item);
+    if (merged) console.log(`🔀 同一班航班已合併 ${merged} 筆舊紀錄：`, key);
 
     st.items.set(key, item);
     changed++;
