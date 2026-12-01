@@ -251,6 +251,21 @@ function renderGroups() {
           <div>${item.inviter ? escapeHtml(item.inviter) : `<span class="muted">尚未綁定</span>`}</div>
         </div>
 
+        <!--
+          行程彙整只在「已綁定但沒設語言」的群組運作，所以這一列只在
+          它真的生效時才出現 —— 翻譯群組看到一個永遠是 0 的欄位只是雜訊。
+        -->
+        ${item.scheduleActive ? `
+        <div class="group-row">
+          <span class="label">行程彙整</span>
+          <div>
+            <span class="tag">記錄 ${item.scheduleCount} 筆</span>
+            ${item.scheduleCount
+              ? `<button class="btn-link" onclick="viewSchedule('${escapeHtml(item.gid)}')">查看／刪除</button>`
+              : `<span class="muted">　尚未記錄到任何日期</span>`}
+          </div>
+        </div>` : ""}
+
         <div class="group-row">
           <span class="label">語言</span>
           <div class="tag-wrap">
@@ -478,6 +493,68 @@ async function batchDeleteSelectedGroups() {
 window.editGroup = gid => {
   const item = groupItems.find(x => x.gid === gid);
   if (item) fillForm(item);
+};
+
+/*
+  行程記錄的檢視與刪除。
+
+  刪除一定要能做：抽取是 LLM 判斷的，遲早會把航班時間看成日期、
+  或認錯公司。而彙整每週都會把同一筆錯的再列一次 ——
+  沒有刪除的辦法，一個錯誤就會每週準時出現在客戶群組裡。
+*/
+async function viewSchedule(gid) {
+  let data;
+  try {
+    data = await api(`/admin/groups/${encodeURIComponent(gid)}/schedule`);
+  } catch (e) {
+    return toast(`讀取失敗：${e.message}`, true);
+  }
+
+  const items = data.items || [];
+  if (!items.length) return toast("這個群組還沒有任何行程記錄");
+
+  const panel = document.getElementById("schedulePanel");
+  const body = document.getElementById("scheduleBody");
+
+  document.getElementById("scheduleTitle").textContent =
+    `行程記錄　${data.items.length} 筆`;
+
+  body.innerHTML = items.map(it => `
+    <div class="schedule-item">
+      <div>
+        <div class="schedule-date">${escapeHtml(it.dateText || it.startDate)}</div>
+        <div class="schedule-subject">
+          <span class="tag">${escapeHtml(it.category)}</span>
+          ${escapeHtml([it.company, it.person].filter(Boolean).join("-") || "（未標示）")}
+          ${it.detail ? `　${escapeHtml(it.detail)}` : ""}
+        </div>
+        ${it.sourceText ? `<div class="schedule-source">${escapeHtml(it.sourceText)}</div>` : ""}
+      </div>
+      <button class="btn-unblock"
+        onclick="deleteScheduleItem('${escapeHtml(gid)}', '${escapeHtml(it.key)}')">刪除</button>
+    </div>`).join("");
+
+  panel.dataset.gid = gid;
+  panel.hidden = false;
+  panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function deleteScheduleItem(gid, key) {
+  if (!confirm("確定要刪除這筆行程記錄嗎？\n刪除後不會再出現在每週彙整裡。")) return;
+  try {
+    await api(`/admin/groups/${encodeURIComponent(gid)}/schedule/${encodeURIComponent(key)}`,
+      { method: "DELETE" });
+    toast("✅ 已刪除");
+    await Promise.all([viewSchedule(gid), loadGroups()]);
+  } catch (e) {
+    toast(`刪除失敗：${e.message}`, true);
+  }
+}
+
+window.viewSchedule = viewSchedule;
+window.deleteScheduleItem = deleteScheduleItem;
+window.closeSchedulePanel = () => {
+  document.getElementById("schedulePanel").hidden = true;
 };
 
 window.deleteGroupSettings = deleteGroupSettings;

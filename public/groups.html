@@ -75,6 +75,20 @@
 <div class="batch-bar"><span class="batch-count" id="selectedSummary">已選取 0 筆</span><button id="selectAllBtn" class="btn btn-ghost btn-sm">全選</button><button id="clearSelectedBtn" class="btn btn-ghost btn-sm">清除</button><button id="batchDeleteBtn" class="btn btn-danger btn-sm">🗑 批次刪除</button></div>
 <div id="groupList" class="card-grid"></div></div>
 
+<!--
+  行程記錄面板。預設隱藏，從群組卡片的「查看／刪除」打開。
+  不做成彈窗是因為原始訊息可能很長，需要可捲動的空間才看得清楚
+  機器人到底是從哪句話抽出這筆日期的。
+-->
+<div class="panel" id="schedulePanel" hidden>
+  <div class="panel-header">
+    <h2><span class="ph-icon">🗓️</span><span id="scheduleTitle">行程記錄</span></h2>
+    <button class="btn btn-ghost btn-sm" onclick="closeSchedulePanel()">✕ 關閉</button>
+  </div>
+  <p class="form-hint mb-16">日期由 AI 從群組訊息中抽出，偶爾會認錯。刪掉的項目不會再出現在每週彙整裡；過期的項目會自動消失。</p>
+  <div id="scheduleBody"></div>
+</div>
+
 <div class="panel"><div class="panel-header"><h2><span class="ph-icon">🚫</span>已停用的群組</h2></div>
 <p class="form-hint mb-16">機器人被移出群組、或在後台刪除設定後，該群組會列在這裡並停止服務。解除後即可重新設定。</p>
 <div id="blockedGroupList"></div></div>
