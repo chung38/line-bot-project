@@ -4710,11 +4710,20 @@ function sortByStart(a, b) {
 }
 
 /*
-  LINE 直式氣泡大約容得下 20 個全形字。超過就換行，而換行後的續行會貼齊
-  最左邊 —— 「BR397 0915-1135」掉到下一行頂格，整個清單的欄位就斷掉了，
-  看起來像亂碼。所以排版前先量寬度，自己決定在哪裡斷。
+  一行放得下幾個全形字。
+
+  從實機截圖反推出來的：「12/28（一）　善德-裴文雄　出境」是 15 個全形單位，
+  在直式畫面被折斷；「2/7（日）　聚隆-鄧順　期滿」是 13，沒有被折。
+  所以臨界值在 13～14 之間，取 13。
+
+  這個數字會隨手機和字級變動，所以做成環境變數 —— 換手機或改字體大小時
+  不用改程式，調 DIGEST_LINE_WIDTH 就好。
+
+  折行本身不是問題，問題是 LINE 折行後的續行會貼齊最左邊 ——
+  「BR397 0915-1135」掉到下一行頂格，整個清單的欄位就斷掉。
+  所以排版前先量寬度，自己決定在哪裡斷。
 */
-const DIGEST_LINE_WIDTH = 20;
+const DIGEST_LINE_WIDTH = Number(process.env.DIGEST_LINE_WIDTH ?? 13);
 
 function displayWidth(text = "") {
   let n = 0;
@@ -4736,13 +4745,88 @@ function formatDateHead(ymd, currentYear = null, withYear = false) {
 }
 
 /**
+ * 同一個人在同一天的多筆事項併成一筆。
+ *
+ * 杜友堅 1/11 同時有「結算」和「驗證」，原本是兩行，而兩行的前半
+ * 「・聚隆-杜友堅」一字不差 —— 重複的部分佔掉大半行寬，真正的差異
+ * （結算 / 驗證）反而被擠到看不見。併成「結算、驗證」一行。
+ *
+ * 細節不能一起併掉：併完只剩一行，但兩個事項可能各有各的細節，
+ * 所以細節仍然各自列在續行，只有同時存在多個時才標上是哪一項的。
+ */
+function mergeSameSubjectSameDay(group) {
+  const bySubject = new Map();
+
+  for (const it of group) {
+    const k = formatSubject(it);
+    if (!bySubject.has(k)) bySubject.set(k, []);
+    bySubject.get(k).push(it);
+  }
+
+  return [...bySubject.entries()].map(([subject, list]) => {
+    const categories = [];
+    const details = [];
+
+    for (const it of list) {
+      const cat = it.category && it.category !== "其他" ? it.category : "";
+      if (cat && !categories.includes(cat)) categories.push(cat);
+
+      const detail = it.detail && !it.detail.includes(it.category) ? it.detail : "";
+      if (detail) details.push({ cat, detail });
+    }
+
+    // 「其他」沒有類型可顯示時，拿它的細節當主體後面的說明
+    if (!categories.length && details.length === 1) {
+      return { subject, label: details[0].detail, details: [], span: spanOf(list) };
+    }
+
+    return {
+      subject,
+      label: categories.join("、"),
+      details,
+      span: spanOf(list)
+    };
+  });
+}
+
+/** 區間（返鄉 8/24–8/31）的結束日，用來補在事項後面 */
+function spanOf(list) {
+  const ranged = list.find(it => it.endDate && it.endDate !== it.startDate);
+  return ranged ? ranged.endDate : null;
+}
+
+/**
+ * 把「主體」和幾段附加資訊組成行，塞不下的往下折並縮排。
+ *
+ * 附加資訊依序是「至 X（區間結束日）」和細節（班機號＋時間）。
+ * 兩者都可能讓行超出寬度，處理方式一樣，所以寫在一起 ——
+ * 之前把區間直接接在後面不判斷寬度，返鄉那行就超出去被 LINE 折斷了。
+ */
+function pushWrappedLine(out, base, extras) {
+  let line = base;
+  const overflow = [];
+
+  for (const extra of extras) {
+    if (!extra) continue;
+    if (displayWidth(line + "　" + extra) <= DIGEST_LINE_WIDTH && !overflow.length) {
+      line += "　" + extra;
+    } else {
+      overflow.push(extra);
+    }
+  }
+
+  out.push(line);
+  for (const extra of overflow) out.push(`　　${extra}`);
+}
+
+/**
  * 把一批項目依日期分段推進輸出。
  *
- *   ・同一天只印一次日期，底下用「・」列出該日的事項
- *     （2/22 有四個人期滿，原本是四行各自重複「2027/2/22（一）」）
+ *   ・日期一律自成一行，事項一律用「・」條列。格式固定，掃起來才整齊 ——
+ *     單筆時把日期和事項擠在同一行會超出寬度，反而被 LINE 折斷。
  *   ・開啟 withMonthHeaders 時插入月份標題，行內的日期就只要 M/D
  *     （每行開頭都掛著「2027/」是最明顯的雜訊來源）
- *   ・細節（班機號＋時間）塞不進同一行時，自己折到下一行並縮排，
+ *   ・細節（班機號＋時間）塞不進同一行時折到下一行並縮排，
  *     變成刻意的層次而不是被擠出來的斷行
  */
 function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = true) {
@@ -4764,43 +4848,22 @@ function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = t
       }
     }
 
-    /*
-      有月份標題時就不要再印年份 —— 標題已經寫著「2027年1月」，
-      每行再掛一次「2027/」正是原本最明顯的雜訊。
-      傳 null 代表「一律不加年份前綴」。
-    */
-    const head = formatDateHead(date, withMonthHeaders ? null : thisYear, false);
+    out.push(formatDateHead(date, withMonthHeaders ? null : thisYear, false));
 
-    for (let i = 0; i < group.length; i++) {
-      const item = group[i];
-
-      // 區間（返鄉 8/24–8/31）只有起日能拿來分組，結束日補在事項後面
-      const span = item.endDate && item.endDate !== item.startDate
-        ? `　至 ${formatDateHead(item.endDate, withMonthHeaders ? null : thisYear, false).replace(/（.）$/, "")}`
+    for (const entry of mergeSameSubjectSameDay(group)) {
+      // 結束日不帶年份 —— 上面的日期行已經寫了
+      const span = entry.span
+        ? `至 ${formatDateHead(entry.span, null, false).replace(/（.）$/, "")}`
         : "";
 
-      const body = [formatSubject(item)];
-      // 已經在【類型】標題底下時不要每行再寫一次類型
-      if (showCategory && item.category && item.category !== "其他") body.push(item.category);
+      const label = showCategory && entry.label ? `　${entry.label}` : "";
+      const details = entry.details.map(d => {
+        // 一筆裡有好幾個細節時要標出是哪一項的，否則看不出對應關係
+        const prefix = entry.details.length > 1 && d.cat ? `${d.cat}：` : "";
+        return `${prefix}${d.detail}`;
+      });
 
-      // 同一天的第二筆開始不再重複日期，改用「・」接續
-      const lead = group.length === 1
-        ? `${head}　`
-        : (i === 0 ? (out.push(head), "・") : "・");
-
-      let line = lead + body.join("　") + span;
-
-      const detail = item.detail && !item.detail.includes(item.category)
-        ? item.detail
-        : "";
-
-      if (detail && displayWidth(line + "　" + detail) <= DIGEST_LINE_WIDTH) {
-        line += "　" + detail;
-        out.push(line);
-      } else {
-        out.push(line);
-        if (detail) out.push(`　　${detail}`);
-      }
+      pushWrappedLine(out, `・${entry.subject}${label}`, [span, ...details]);
     }
   }
 }
@@ -4843,6 +4906,8 @@ function buildWeeklyDigest(items, todayYMD, soonDays) {
  * 依日期排的清單適合問「接下來要做什麼」，但同一個移工的行程會散在各處 ——
  * 杜友堅的「工作到／結算／驗證／出境」橫跨四個日期，要往回翻才拼得起來。
  * 處理某一個人的事情時，這個檢視一眼就看得完。
+ *
+ * 主體已經在【】標題上，行內就只剩日期和事項，是三種檢視裡最窄的一種。
  */
 function buildPersonDigest(items, todayYMD) {
   const list = [...items.values()];
@@ -4855,31 +4920,48 @@ function buildPersonDigest(items, todayYMD) {
     bySubject.get(k).push(it);
   }
 
-  // 依各人最近的一筆排序，快到期的人排前面
+  // 依各人最早的一筆排序，快到期的人排前面
   const ordered = [...bySubject.entries()].sort((a, b) => {
     const ea = a[1].reduce((m, x) => (x.startDate < m ? x.startDate : m), "9999");
     const eb = b[1].reduce((m, x) => (x.startDate < m ? x.startDate : m), "9999");
     return ea < eb ? -1 : ea > eb ? 1 : a[0].localeCompare(b[0], "zh-Hant");
   });
 
-  const thisYear = Number(String(todayYMD || "").slice(0, 4)) || null;
-  const lines = [`📋 行程彙整（依人）　共 ${list.length} 筆`];
+  const lines = [`📋 依人彙整　共 ${list.length} 筆`];
 
   for (const [subject, group] of ordered) {
     lines.push("", `【${subject}】`);
-    for (const it of group.sort(sortByStart)) {
-      const span = it.endDate && it.endDate !== it.startDate
-        ? `　至 ${formatDateHead(it.endDate, thisYear, false).replace(/（.）$/, "")}`
-        : "";
-      const cat = it.category && it.category !== "其他" ? `　${it.category}` : "";
-      const line = `${formatDateHead(it.startDate, thisYear, false)}${cat}${span}`;
 
-      const detail = it.detail && !it.detail.includes(it.category) ? it.detail : "";
-      if (detail && displayWidth(line + "　" + detail) <= DIGEST_LINE_WIDTH) {
-        lines.push(line + "　" + detail);
-      } else {
-        lines.push(line);
-        if (detail) lines.push(`　　${detail}`);
+    // 同一個人同一天的多筆併成一筆（結算＋驗證 → 結算、驗證）
+    const byDate = new Map();
+    for (const it of group.sort(sortByStart)) {
+      if (!byDate.has(it.startDate)) byDate.set(it.startDate, []);
+      byDate.get(it.startDate).push(it);
+    }
+
+    /*
+      年份只在換年時印一次。同一個人的行程通常集中在相鄰幾個月，
+      每行都掛「2027/」佔掉三個字寬，卻幾乎每行都一樣。
+    */
+    let lastYear = null;
+
+    for (const [date, dayItems] of byDate) {
+      const year = Number(date.slice(0, 4));
+      const head = formatDateHead(date, null, false);
+      const dateLabel = year !== lastYear ? `${year}/${head}` : head;
+      lastYear = year;
+
+      for (const entry of mergeSameSubjectSameDay(dayItems)) {
+        const span = entry.span
+          ? `至 ${formatDateHead(entry.span, null, false).replace(/（.）$/, "")}`
+          : "";
+        const label = entry.label ? `　${entry.label}` : "";
+        const details = entry.details.map(d => {
+          const prefix = entry.details.length > 1 && d.cat ? `${d.cat}：` : "";
+          return `${prefix}${d.detail}`;
+        });
+
+        pushWrappedLine(lines, `${dateLabel}${label}`, [span, ...details]);
       }
     }
   }
@@ -4892,7 +4974,7 @@ function buildPersonDigest(items, todayYMD) {
  * 跟週五那份資料完全相同（都是「全部未過期」），差別只在排法。
  * 依日期排適合當行動清單，依分類排適合盤點「開票期限還有哪幾筆沒處理」。
  */
-function buildMonthlyDigest(items, todayYMD, title = "📋 月底行程總覽") {
+function buildMonthlyDigest(items, todayYMD, title = "📋 月底總覽") {
   const list = [...items.values()];
   if (list.length === 0) return null;
   const thisYear = Number(String(todayYMD || "").slice(0, 4)) || null;
@@ -5333,7 +5415,7 @@ async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
   }
 
   const body =
-    view === "分類" ? buildMonthlyDigest(st.items, todayYMD, "📋 行程彙整（依分類）") :
+    view === "分類" ? buildMonthlyDigest(st.items, todayYMD, "📋 依分類彙整") :
     view === "人"   ? buildPersonDigest(st.items, todayYMD) :
                       buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS);
 
