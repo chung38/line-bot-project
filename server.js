@@ -1876,6 +1876,20 @@ async function deleteGroupSettings(gid, { blocklist = true, reason = "" } = {}) 
   groupIndustry.delete(gid);
   groupSummaryCache.delete(gid);
 
+  /*
+    行程記錄跟著一起清掉。
+
+    機器人被移出群組之後還留著那個群組移工的班機、出境日期，是不該留的資料；
+    而且重新邀入時會冒出一堆舊紀錄，看起來像沒清乾淨。
+
+    代價是誤踢會連同累積的行程一起消失，而那些日期是重建不回來的。
+    真的在意的話，把這段拿掉改成只在後台手動刪除 —— 但預設選「清乾淨」，
+    因為留著別人家的移工行程資料，問題比較大。
+  */
+  groupSchedules.delete(gid);
+  db.collection("groupSchedules").doc(gid).delete()
+    .catch(e => console.error("清除行程記錄失敗:", gid, e.message));
+
   if (blocklist) {
     deletedGroups.add(gid);
     joinedGroups.delete(gid);
@@ -4564,6 +4578,36 @@ function scheduleItemKey(item) {
   return `${item.company}|${item.person}|${item.category}`;
 }
 
+/*
+  舊版用過的類型名稱 → 現在的名稱。
+
+  改名之後，已經存著舊名稱的紀錄會變成孤兒：FLIGHT_CATEGORIES 認不得「回程」，
+  同一班飛機的「班機」和「回程」兩筆就合併不掉，彙整裡會一直並排出現。
+  在載入時換掉，比永遠在各處同時支援新舊兩套名稱乾淨。
+*/
+const LEGACY_CATEGORY_RENAMES = { 去程: "出境", 回程: "入境" };
+
+function migrateLegacyCategories(items) {
+  /*
+    鍵本身也含類型（「善德|裴文雄|回程」），所以只改欄位不改鍵的話，
+    下次同一筆寫進來會用新鍵「…|入境」，又變成兩筆。鍵要一起換。
+
+    先收集再套用，不要邊走邊改 Map。
+  */
+  const pending = [];
+  for (const [k, v] of items) {
+    const next = LEGACY_CATEGORY_RENAMES[v?.category];
+    if (next) pending.push([k, v, next]);
+  }
+
+  for (const [oldKey, v, next] of pending) {
+    v.category = next;
+    items.delete(oldKey);
+    items.set(scheduleItemKey(v), v);
+  }
+  return pending.length;
+}
+
 /**
  * 已存資料裡的重複航班清一次。
  *
@@ -4873,10 +4917,12 @@ async function loadGroupSchedules() {
     真正待發的那一期抹掉。
   */
   let mergedTotal = 0;
+  let migratedTotal = 0;
 
   snapshot.forEach(doc => {
     const d = doc.data() || {};
     const items = new Map(Object.entries(d.items || {}));
+    migratedTotal += migrateLegacyCategories(items);
     mergedTotal += mergeExistingFlightDuplicates(items);
 
     groupSchedules.set(doc.id, {
@@ -4888,6 +4934,9 @@ async function loadGroupSchedules() {
   });
 
   console.log(`✅ 已載入 ${groupSchedules.size} 個群組的行程記錄`);
+  if (migratedTotal) {
+    console.log(`♻️ 載入時更新了 ${migratedTotal} 筆舊的事項類型`);
+  }
   if (mergedTotal) {
     console.log(`🔀 載入時合併了 ${mergedTotal} 筆重複航班`);
   }
