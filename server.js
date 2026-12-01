@@ -129,6 +129,32 @@ const SPEAKER_LABEL_MODE = ["auto", "always", "never"]
 const SKIP_ACK_MESSAGES = process.env.SKIP_ACK_MESSAGES !== "false";
 
 /*
+  行程彙整（給「已綁定但沒設翻譯語言」的群組用）。
+
+  這些群組機器人本來不做事，改成安靜記錄訊息裡的人事行程日期，
+  每週五下午和月底各回覆一份彙整。全部走 reply，不花 LINE 額度。
+*/
+const SCHEDULE_DIGEST_ENABLED = process.env.SCHEDULE_DIGEST_ENABLED !== "false";
+
+// 觸發時間：星期幾（0=日、5=五）與台北時間幾點
+const DIGEST_WEEKLY_DOW = Number(process.env.DIGEST_WEEKLY_DOW ?? 5);
+const DIGEST_HOUR = Number(process.env.DIGEST_HOUR ?? 13);
+
+// 幾天內算「近期」，在週五彙整裡獨立標記在最上面
+const DIGEST_SOON_DAYS = Number(process.env.DIGEST_SOON_DAYS ?? 7);
+
+// 該發的時間點過了這麼多天還沒送出，就放棄那一期（主要是月底那份）
+const DIGEST_MAX_PENDING_DAYS = Number(process.env.DIGEST_MAX_PENDING_DAYS ?? 7);
+
+/*
+  reply 送不出去時要不要改用 push。預設關閉。
+
+  push 是按群組人數計費的，輕用量方案一個月只有 200 則，
+  一個 14 人群組的彙整就扣 14 則。等升級方案後再打開。
+*/
+const DIGEST_ALLOW_PUSH = process.env.DIGEST_ALLOW_PUSH === "true";
+
+/*
   機器人被移出群組時，要不要把這個群組永久列入封鎖清單。
 
   預設 false。額度是算在邀請人的 userId 上，不是算在群組上，
@@ -3472,6 +3498,9 @@ adminRouter.get("/groups", async (req, res) => {
           langs,
           setupState,
           blocked: isBlocked,
+          // 行程彙整：後台才看得出這個群組是不是走這條路、記了幾筆
+          scheduleActive: isScheduleGroup(gid),
+          scheduleCount: groupSchedules.get(gid)?.items.size || 0,
           joinedAt: joinInfo?.joinedAt || null,
           industry: groupIndustry.get(gid) || null,
           inviter,
@@ -3568,6 +3597,64 @@ adminRouter.put("/groups/:gid/settings", async (req, res) => {
     await addAdminLog("UPSERT_GROUP_SETTINGS", `更新群組 ${gid} 設定`, req.auth.user, { gid, langs, industry, inviter });
 
     res.json({ success: true, group: { gid, langs, industry: industry || null, inviter: inviter || null } });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/*
+  行程記錄的後台維護。
+
+  一定要能刪：抽取是 LLM 做的，會把航班時間看成日期、或是認錯公司，
+  而彙整每週都會把錯的那筆再列一次。沒有刪除的方法，錯誤就永遠留著。
+*/
+adminRouter.get("/groups/:gid/schedule", (req, res) => {
+  const { gid } = req.params;
+  const st = groupSchedules.get(gid);
+  const todayYMD = taipeiYMD();
+
+  const items = [...(st?.items || new Map()).entries()]
+    .map(([key, v]) => ({ key, ...v, expired: v.endDate < todayYMD }))
+    .sort((a, b) => (a.startDate < b.startDate ? -1 : a.startDate > b.startDate ? 1 : 0));
+
+  res.json({
+    success: true,
+    gid,
+    mode: st?.mode || "auto",
+    active: isScheduleGroup(gid),
+    lastWeeklyKey: st?.lastWeeklyKey || null,
+    lastMonthlyKey: st?.lastMonthlyKey || null,
+    items
+  });
+});
+
+adminRouter.delete("/groups/:gid/schedule/:key", async (req, res) => {
+  try {
+    const { gid, key } = req.params;
+    const st = groupSchedules.get(gid);
+    if (!st?.items.has(key)) {
+      return res.status(404).json({ success: false, error: "找不到這筆記錄" });
+    }
+    st.items.delete(key);
+    await persistSchedule(gid);
+    await addAdminLog("DELETE_SCHEDULE_ITEM", `刪除群組 ${gid} 的行程 ${key}`, req.auth.user, { gid, key });
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+adminRouter.put("/groups/:gid/schedule-mode", async (req, res) => {
+  try {
+    const { gid } = req.params;
+    const mode = req.body?.mode;
+    if (!["auto", "on", "off"].includes(mode)) {
+      return res.status(400).json({ success: false, error: "mode 必須是 auto / on / off" });
+    }
+    getScheduleState(gid).mode = mode;
+    await persistSchedule(gid);
+    await addAdminLog("SET_SCHEDULE_MODE", `群組 ${gid} 行程彙整設為 ${mode}`, req.auth.user, { gid, mode });
+    res.json({ success: true, mode, active: isScheduleGroup(gid) });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
@@ -4195,6 +4282,725 @@ async function dispatchTranslation({ gid, uid, replyToken, message, prefix = "",
   return null;
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   行程彙整（第一階段）
+
+   用途：群組裡「公司-姓名 + 日期 + 事項」這類人事行程訊息，
+   機器人安靜地收起來，週五下午和月底各回覆一份彙整。
+
+   為什麼這樣設計，有幾個決定值得記下來：
+
+   ・只用 reply 不用 push。LINE 的額度是按「收訊人數」算的，
+     14 人的群組 push 一次就扣 14 則，而輕用量一個月只有 200 則。
+     reply 不計費，所以整套功能 0 則額度。
+
+   ・不需要排程器。判斷掛在訊息進來的時候（「現在過了本週五 13:00 嗎？
+     這週送過了嗎？」），Render 免費方案休眠也不影響 —— 沒人講話本來就不用送。
+
+   ・抽取在訊息進來時就做，不是等到週五。這樣後台隨時看得到最新資料，
+     週五只負責排版，而且哪次彙整掛掉資料也不會跟著不見。
+     成本很低：regex 先篩掉沒有日期的訊息，剩下的才呼叫 LLM。
+
+   ・目的是「日期久的容易忘記」。短天期的急件使用者當下就處理掉了，
+     不是這個功能要解的問題 —— 所以不做即時提醒，週期性重複列出就夠了。
+   ═══════════════════════════════════════════════════════════════ */
+
+const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/*
+  Render 跑在 UTC，但所有日期判斷都必須用台北時間 ——
+  「週五下午」「月底」「今天過期了沒」用 UTC 算會整整差八小時，
+  台灣時間週五早上八點之前都還會被當成週四。
+
+  台灣沒有日光節約時間，固定 +8，所以直接位移再讀 UTC 欄位是正確的。
+*/
+function taipeiDate(date = new Date()) {
+  return new Date(date.getTime() + TAIPEI_OFFSET_MS);
+}
+
+/** 台北時間的 YYYY-MM-DD */
+function taipeiYMD(date = new Date()) {
+  const t = taipeiDate(date);
+  return [
+    t.getUTCFullYear(),
+    String(t.getUTCMonth() + 1).padStart(2, "0"),
+    String(t.getUTCDate()).padStart(2, "0")
+  ].join("-");
+}
+
+/** 台北時間的星期（0=日 … 5=五 … 6=六）與小時 */
+function taipeiDowHour(date = new Date()) {
+  const t = taipeiDate(date);
+  return { dow: t.getUTCDay(), hour: t.getUTCHours() };
+}
+
+/** 年月鍵，判斷「這個月的月底彙整送過了沒」 */
+function taipeiMonthKey(date = new Date()) {
+  return taipeiYMD(date).slice(0, 7);
+}
+
+/*
+  週鍵。刻意用「本週五的日期」當鍵，而不是 ISO 週數 ——
+  ISO 週從週一起算，跨年那幾天的週數規則很繞，
+  而我們只關心「這個週五送過了沒」，直接拿那天的日期最不會錯。
+*/
+function taipeiWeekKey(date = new Date()) {
+  const t = taipeiDate(date);
+  const diffToFriday = DIGEST_WEEKLY_DOW - t.getUTCDay();
+  const friday = new Date(t.getTime() + diffToFriday * 86400000);
+  return [
+    friday.getUTCFullYear(),
+    String(friday.getUTCMonth() + 1).padStart(2, "0"),
+    String(friday.getUTCDate()).padStart(2, "0")
+  ].join("-");
+}
+
+/** 該月有幾天 */
+function daysInMonth(year, month1to12) {
+  return new Date(Date.UTC(year, month1to12, 0)).getUTCDate();
+}
+
+/** 兩個 YYYY-MM-DD 相差幾天 */
+function daysBetween(fromYMD, toYMD) {
+  return Math.round((Date.parse(toYMD + "T00:00:00Z") - Date.parse(fromYMD + "T00:00:00Z")) / 86400000);
+}
+
+const WEEKDAY_ZH = ["日", "一", "二", "三", "四", "五", "六"];
+
+/**
+ * YYYY-MM-DD →「12/22（二）」，不同年則是「2027/1/5（二）」。
+ *
+ * 跨年的年份一定要標。彙整是「全部未過期」，清單常常橫跨年底，
+ * 只寫月日的話「10/16、12/21、1/5、8/24、10/1」看起來像亂序，
+ * 實際上是依日期排好的 —— 讀的人會以為程式壞了。
+ */
+function formatDisplayDate(ymd, currentYear = null) {
+  const d = new Date(ymd + "T00:00:00Z");
+  if (Number.isNaN(d.getTime())) return ymd;
+  const year = d.getUTCFullYear();
+  const prefix = currentYear && year !== currentYear ? `${year}/` : "";
+  return `${prefix}${d.getUTCMonth() + 1}/${d.getUTCDate()}（${WEEKDAY_ZH[d.getUTCDay()]}）`;
+}
+
+/* ── 粗篩 ────────────────────────────────────────────────────
+   這一關只回答「這則訊息裡有沒有疑似日期」，答錯一點沒關係 ——
+   放行的會再交給 LLM 判斷，LLM 看得到上下文。
+
+   真正要避開的是「長得像日期但絕對不是」的東西，因為它們在這些
+   群組裡每天都在出現，放行等於每則訊息都要付 LLM 的錢：
+     04 834 5369      電話
+     0963-174900      電話
+     0925-1210        航班時間（注意沒有斜線，這是跟 8/24-8/31 的差別）
+     18100 / 19500    金額
+     CI831 / VN579    航班號
+*/
+const DATE_PATTERNS = [
+  /\b\d{1,2}\s*\/\s*\d{1,2}\b/,                  // 10/2、8/24-8/31
+  /\d{4}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{1,2}/,      // 2026-10-28、2026/10/28
+  /\d{2,3}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/,    // 115年09月22日（民國）
+  /\d{1,2}\s*月\s*\d{1,2}\s*日/,                  // 9月22日
+  /(今天|今日|明天|明日|後天|大後天|下週|下周|下星期|這週|本週|下個月|這個月|月底|月初|月中|年底)/
+];
+
+function looksLikeScheduleMessage(text = "") {
+  const t = String(text || "");
+  if (!t.trim()) return false;
+  return DATE_PATTERNS.some(re => re.test(t));
+}
+
+/* ── LLM 抽取 ─────────────────────────────────────────────── */
+
+const SCHEDULE_CATEGORIES = [
+  "承接", "驗證", "開票期限", "班機", "出境", "返鄉",
+  "轉出到期", "結算", "滿年資", "體檢", "居留證", "其他"
+];
+
+function buildScheduleExtractPrompt(todayYMD) {
+  return `你是台灣人力仲介公司的行程記錄助理。從 LINE 群組訊息中抽出「未來要做的事」。
+
+今天是 ${todayYMD}（台北時間）。
+
+# 輸出格式
+只輸出 JSON，不要任何說明文字、不要程式碼框：
+{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":""}]}
+
+沒有任何可抽出的行程時輸出 {"items":[]}。
+
+# 欄位說明
+company   公司／工廠名稱，例如 聚隆、美傢、欽大、日大、善德。訊息沒提到就留空字串。
+person    移工姓名，用訊息裡出現的寫法（中文姓名優先）。沒有就留空字串。
+category  必須是以下其中之一：${SCHEDULE_CATEGORIES.join("、")}
+startDate 開始日期。單一日期時與 endDate 相同。
+endDate   結束日期。
+dateText  給人看的原始日期寫法，保留訊息中的表達方式。
+detail    10 個字以內的事項描述。
+
+# 日期規則
+・民國年要換算：114年=2025、115年=2026、116年=2027。
+・沒有年份時，取「從今天算起最近的未來日期」。
+  例：今天是 2026-10-05，訊息寫 01/17 → 2027-01-17（不是 2026-01-17）。
+・區間要分開填：「8/24-8/31返鄉」→ startDate 2026-08-24、endDate 2026-08-31、dateText「8/24–8/31」。
+・二擇一也用區間表示：「12/22或12/23出境」→ start 12/22、end 12/23、dateText「12/22或12/23」。
+・相對日期用今天換算成絕對日期，dateText 保留原文（「下週三」）。
+・已經過去的日期不要輸出。
+
+# 絕對不是日期的東西
+・電話號碼：04 834 5369、0963-174900、(02) 4129000
+・航班時間：0925-1210、1055-1525、18:00 19:50（沒有斜線，而且通常緊接在航班號後面）
+・航班號：CI831、VN579、BR397、CX489
+・金額：18100、19500、NT$19500
+・地址門牌：510彰化縣員林市…33號
+・行李重量：23KG、7KG
+・罰款：140元
+
+# 一則訊息可以有多筆
+同一個人多個日期要拆成多筆，各自給 category。
+
+# 範例
+訊息「聚隆-那塔朋　機票+接送:18100　10/16 CI831 0925-1210　11/08 CI834 1055-1525　開票期限:10/12 1200」
+→ 三筆：班機 10/16、班機 11/08、開票期限 10/12。
+  18100 是金額、0925-1210 是航班時間，都不是日期。
+
+訊息「聚隆黎青松 2026-12-24 滿12年，要出境　預計工作到12/18　12/21結算　12/22或12/23班機出境」
+→ 四筆：滿年資 12/24、其他(工作到) 12/18、結算 12/21、出境 12/22–12/23。
+
+訊息「明天加班取消」
+→ {"items":[]}　（有日期，但不是要記的人事行程）`;
+}
+
+/** 從模型回應裡挖出 JSON —— 模型偶爾會加上說明文字或程式碼框 */
+function parseScheduleJson(raw) {
+  if (!raw) return [];
+  let s = String(raw).trim();
+
+  // 去掉 ```json ... ``` 外框
+  s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+
+  // 抓第一個 { 到最後一個 }
+  const start = s.indexOf("{");
+  const end = s.lastIndexOf("}");
+  if (start < 0 || end <= start) return [];
+
+  try {
+    const parsed = JSON.parse(s.slice(start, end + 1));
+    return Array.isArray(parsed?.items) ? parsed.items : [];
+  } catch {
+    return [];
+  }
+}
+
+const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * 把模型吐出來的東西整理成可信的記錄。
+ * 模型會出錯，所以這裡逐欄檢查 —— 日期格式不對、分類不在清單裡、
+ * 或者連公司帶姓名都空白的，一律丟掉而不是硬存進去。
+ */
+function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
+  if (!item || typeof item !== "object") return null;
+
+  const company = String(item.company || "").trim().slice(0, 40);
+  const person = String(item.person || "").trim().slice(0, 40);
+
+  // 公司和姓名都沒有就無法當成「某個人的行程」，也無法去重
+  if (!company && !person) return null;
+
+  let startDate = String(item.startDate || "").trim();
+  let endDate = String(item.endDate || "").trim();
+  if (!YMD_RE.test(startDate)) return null;
+  if (!YMD_RE.test(endDate)) endDate = startDate;
+  if (endDate < startDate) [startDate, endDate] = [endDate, startDate];
+
+  // 已經過期的不收（結束日在今天之前）
+  if (endDate < todayYMD) return null;
+
+  const category = SCHEDULE_CATEGORIES.includes(item.category)
+    ? item.category
+    : "其他";
+
+  return {
+    company,
+    person,
+    category,
+    startDate,
+    endDate,
+    dateText: String(item.dateText || "").trim().slice(0, 40) || formatDisplayDate(startDate),
+    detail: String(item.detail || "").trim().slice(0, 60),
+    sourceText: String(sourceText || "").slice(0, 500),
+    messageId: messageId || null,
+    updatedAt: Date.now()
+  };
+}
+
+/** 去重的鍵：同一個人的同一類事項，新的蓋掉舊的 */
+function scheduleItemKey(item) {
+  return `${item.company}|${item.person}|${item.category}`;
+}
+
+/* ── 儲存 ──────────────────────────────────────────────────
+   一個群組一份文件（groupSchedules/{gid}），項目放在 items 這個 map 裡。
+   這樣彙整時只要讀一次 Firestore，不必查詢整個集合。
+   每筆約 200 bytes，累積一兩百筆也遠低於 Firestore 單一文件 1MB 的上限。
+*/
+
+/** Firestore 的 map 欄位鍵不能含 . / ~ * [ ]，公司名稱偶爾會有標點 */
+function safeFieldKey(key) {
+  return String(key).replace(/[./~*[\]]/g, "_");
+}
+
+/** 丟掉結束日已經在今天之前的項目。回傳 [留下的 Map, 丟掉幾筆] */
+function pruneExpired(itemsObj, todayYMD) {
+  const kept = new Map();
+  let dropped = 0;
+  for (const [k, v] of Object.entries(itemsObj || {})) {
+    if (v?.endDate && v.endDate >= todayYMD) kept.set(k, v);
+    else dropped++;
+  }
+  return [kept, dropped];
+}
+
+/* ── 彙整排版 ──────────────────────────────────────────── */
+
+/** 「聚隆-黎青松」；缺一邊就只顯示另一邊 */
+function formatSubject(item) {
+  if (item.company && item.person) return `${item.company}-${item.person}`;
+  return item.company || item.person || "（未標示）";
+}
+
+/**
+ * 一行：日期　主體　事項
+ *
+ * 單一日期一律用「12/22（二）」的統一格式，掃清單時對得整齊，而且有星期可看。
+ * 區間和二擇一才用原文 —— 「8/24–8/31」「12/22或12/23」帶的資訊是
+ * 單一日期表達不出來的，這時忠實呈現比整齊重要。
+ */
+function formatScheduleLine(item, currentYear = null) {
+  /*
+    區間用原文（「8/24–8/31」「12/22或12/23」），但原文沒有年份，
+    排在明年的區間會看起來像排錯位置 —— 所以跨年時自己補上年份前綴。
+  */
+  const startYear = Number(item.startDate.slice(0, 4));
+  const yearPrefix = currentYear && startYear !== currentYear ? `${startYear}/` : "";
+
+  const date = item.startDate === item.endDate
+    ? formatDisplayDate(item.startDate, currentYear)
+    : (item.dateText
+        ? `${yearPrefix}${item.dateText}`
+        : `${formatDisplayDate(item.startDate, currentYear)}–${formatDisplayDate(item.endDate, currentYear)}`);
+  const detail = item.detail ? `　${item.detail}` : "";
+  return `　${date}　${formatSubject(item)}${detail}`;
+}
+
+function sortByStart(a, b) {
+  if (a.startDate !== b.startDate) return a.startDate < b.startDate ? -1 : 1;
+  return formatSubject(a).localeCompare(formatSubject(b), "zh-Hant");
+}
+
+/**
+ * 週五彙整：依日期排序，近期的獨立成一段放最上面。
+ *
+ * 分段的理由：內容是「全部未過期」，累積起來可能橫跨半年幾十筆，
+ * 快到期的那筆混在中間就等於沒提醒到 —— 而「久了會忘記」正是這個功能的目的。
+ */
+function buildWeeklyDigest(items, todayYMD, soonDays) {
+  const list = [...items.values()].sort(sortByStart);
+  if (list.length === 0) return null;
+  const thisYear = Number(todayYMD.slice(0, 4));
+
+  const soon = [];
+  const later = [];
+  for (const it of list) {
+    const d = daysBetween(todayYMD, it.startDate);
+    (d <= soonDays ? soon : later).push(it);
+  }
+
+  const lines = [`📋 行程彙整　共 ${list.length} 筆`];
+  if (soon.length) {
+    lines.push("", `⚠️ ${soonDays} 天內`);
+    soon.forEach(it => lines.push(formatScheduleLine(it, thisYear)));
+  }
+  if (later.length) {
+    lines.push("", "📅 之後");
+    later.forEach(it => lines.push(formatScheduleLine(it, thisYear)));
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 月底彙整：同一批資料，但依事項類型分組。
+ *
+ * 跟週五那份資料完全相同（都是「全部未過期」），差別只在排法。
+ * 依日期排適合當行動清單，依分類排適合盤點「開票期限還有哪幾筆沒處理」。
+ */
+function buildMonthlyDigest(items, todayYMD) {
+  const list = [...items.values()];
+  if (list.length === 0) return null;
+  const thisYear = Number(String(todayYMD || "").slice(0, 4)) || null;
+
+  const byCategory = new Map();
+  for (const it of list) {
+    if (!byCategory.has(it.category)) byCategory.set(it.category, []);
+    byCategory.get(it.category).push(it);
+  }
+
+  // 類型順序固定，讓每個月的報表長得一樣，好比對
+  const ordered = SCHEDULE_CATEGORIES.filter(c => byCategory.has(c));
+  for (const c of byCategory.keys()) if (!ordered.includes(c)) ordered.push(c);
+
+  const lines = [`📋 月底行程總覽　共 ${list.length} 筆`];
+  for (const cat of ordered) {
+    lines.push("", `【${cat}】`);
+    byCategory.get(cat).sort(sortByStart).forEach(it => lines.push(formatScheduleLine(it, thisYear)));
+  }
+  return lines.join("\n");
+}
+
+/* ── 觸發判斷 ──────────────────────────────────────────────
+   不用排程器。每則訊息進來時問：「最近一次該發的時間點過了嗎？那次發了嗎？」
+
+   這樣 Render 免費方案休眠也不影響 —— 沒人講話本來就不需要發，
+   而有人講話時程式一定是醒著的。
+*/
+
+/** 最近一個已經過去的「週五 13:00」是哪一天 */
+function lastPassedWeekly(now, dow0to6, hour0to23) {
+  const t = taipeiDate(now);
+  const dow = t.getUTCDay();
+  const hour = t.getUTCHours();
+
+  let back;
+  if (dow === dow0to6) back = hour >= hour0to23 ? 0 : 7;
+  else if (dow > dow0to6) back = dow - dow0to6;
+  else back = dow + (7 - dow0to6);
+
+  const target = new Date(t.getTime() - back * 86400000);
+  return [
+    target.getUTCFullYear(),
+    String(target.getUTCMonth() + 1).padStart(2, "0"),
+    String(target.getUTCDate()).padStart(2, "0")
+  ].join("-");
+}
+
+/** 最近一個已經過去的「月底 13:00」，回傳 { key: "2026-12", ymd } */
+function lastPassedMonthly(now, hour0to23) {
+  const ymd = taipeiYMD(now);
+  const [y, m, d] = ymd.split("-").map(Number);
+  const { hour } = taipeiDowHour(now);
+  const pad = n => String(n).padStart(2, "0");
+
+  if (d === daysInMonth(y, m) && hour >= hour0to23) {
+    return { key: `${y}-${pad(m)}`, ymd };
+  }
+  const py = m === 1 ? y - 1 : y;
+  const pm = m === 1 ? 12 : m - 1;
+  return { key: `${py}-${pad(pm)}`, ymd: `${py}-${pad(pm)}-${pad(daysInMonth(py, pm))}` };
+}
+
+/**
+ * 這個群組現在該發哪一種彙整？回傳 "monthly" | "weekly" | null
+ *
+ * 月底優先：月底剛好是週五時只發一份，不要連發兩則洗版。
+ *
+ * maxPendingDays 只對月底那份有實際作用：月底過了二十天才有人講話時，
+ * 補一份標題寫著「月底總覽」的東西很奇怪，不如跳過。
+ *
+ * 對週五那份幾乎不會觸發 —— 最近的週五永遠在七天以內。這是對的：
+ * 彙整內容是「全部未過期」，沉寂三個月的群組甦醒時收到的仍然是當下正確的清單，
+ * 不像「本週摘要」那種晚送就失真。
+ */
+function dueDigestKind(state, now, { weeklyDow, hour, maxPendingDays }) {
+  const todayYMD = taipeiYMD(now);
+
+  const monthly = lastPassedMonthly(now, hour);
+  if (state.lastMonthlyKey !== monthly.key &&
+      daysBetween(monthly.ymd, todayYMD) <= maxPendingDays) {
+    return "monthly";
+  }
+
+  const weeklyYMD = lastPassedWeekly(now, weeklyDow, hour);
+  if (state.lastWeeklyKey !== weeklyYMD &&
+      daysBetween(weeklyYMD, todayYMD) <= maxPendingDays) {
+    return "weekly";
+  }
+
+  return null;
+}
+
+/**
+ * 過期但還沒標記的，要補標記成已發（但不送出）。
+ * 不做的話，一個沉寂三個月的群組會在下次有人講話時收到一份過時的彙整。
+ */
+function overdueKeysToSkip(state, now, { weeklyDow, hour, maxPendingDays }) {
+  const todayYMD = taipeiYMD(now);
+  const skip = {};
+
+  const monthly = lastPassedMonthly(now, hour);
+  if (state.lastMonthlyKey !== monthly.key &&
+      daysBetween(monthly.ymd, todayYMD) > maxPendingDays) {
+    skip.lastMonthlyKey = monthly.key;
+  }
+
+  const weeklyYMD = lastPassedWeekly(now, weeklyDow, hour);
+  if (state.lastWeeklyKey !== weeklyYMD &&
+      daysBetween(weeklyYMD, todayYMD) > maxPendingDays) {
+    skip.lastWeeklyKey = weeklyYMD;
+  }
+
+  return skip;
+}
+
+/* ── 與 Firestore／OpenAI／LINE 的接線 ──────────────────── */
+
+/*
+  記憶體快取，照 groupLang 那些的做法：開機載入一次，之後讀記憶體、寫兩邊。
+  彙整時要讀整份清單，每次都查 Firestore 會拖慢訊息處理。
+*/
+const groupSchedules = new Map(); // gid → { items: Map, lastWeeklyKey, lastMonthlyKey, mode }
+
+async function loadGroupSchedules() {
+  const snapshot = await db.collection("groupSchedules").get();
+  snapshot.forEach(doc => {
+    const d = doc.data() || {};
+    groupSchedules.set(doc.id, {
+      items: new Map(Object.entries(d.items || {})),
+      lastWeeklyKey: d.lastWeeklyKey || null,
+      lastMonthlyKey: d.lastMonthlyKey || null,
+      mode: d.mode || "auto"
+    });
+  });
+  console.log(`✅ 已載入 ${groupSchedules.size} 個群組的行程記錄`);
+}
+
+function getScheduleState(gid) {
+  if (!groupSchedules.has(gid)) {
+    groupSchedules.set(gid, {
+      items: new Map(),
+      lastWeeklyKey: null,
+      lastMonthlyKey: null,
+      mode: "auto"
+    });
+  }
+  return groupSchedules.get(gid);
+}
+
+async function persistSchedule(gid) {
+  const st = getScheduleState(gid);
+  const items = {};
+  for (const [k, v] of st.items) items[safeFieldKey(k)] = v;
+  try {
+    await db.collection("groupSchedules").doc(gid).set({
+      items,
+      lastWeeklyKey: st.lastWeeklyKey,
+      lastMonthlyKey: st.lastMonthlyKey,
+      mode: st.mode,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+  } catch (e) {
+    console.error("行程記錄寫入失敗:", gid, e.message);
+  }
+}
+
+/*
+  這個群組要不要跑行程彙整。
+
+  預設條件是「已綁定授權者、但沒有設定翻譯語言」—— 也就是機器人在這個群組
+  本來就不做事。但不把條件寫死：哪天有人在這種群組設了語言，
+  功能會無聲無息停掉，沒有人會知道為什麼。所以留一個明確的開關可以蓋過。
+*/
+function isScheduleGroup(gid) {
+  if (!SCHEDULE_DIGEST_ENABLED) return false;
+  const mode = groupSchedules.get(gid)?.mode || "auto";
+  if (mode === "on") return true;
+  if (mode === "off") return false;
+  const hasInviter = Boolean(groupInviter.get(gid));
+  const hasLangs = (groupLang.get(gid) || new Set()).size > 0;
+  return hasInviter && !hasLangs;
+}
+
+/** 呼叫模型抽出行程項目。失敗一律回空陣列 —— 這個功能不該讓訊息處理中斷 */
+async function extractScheduleItems(text, todayYMD) {
+  try {
+    const res = await axios.post(
+      "https://api.openai.com/v1/chat/completions",
+      {
+        model: TRANSLATE_MODEL,
+        max_completion_tokens: OPENAI_MAX_COMPLETION_TOKENS,
+        ...(OPENAI_REASONING_EFFORT && !/^gpt-4/.test(TRANSLATE_MODEL)
+          ? { reasoning_effort: OPENAI_REASONING_EFFORT }
+          : {}),
+        messages: [
+          { role: "system", content: buildScheduleExtractPrompt(todayYMD) },
+          { role: "user", content: text }
+        ]
+      },
+      {
+        headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+        timeout: OPENAI_TIMEOUT_MS
+      }
+    );
+
+    recordTokenUsage(res.data?.usage, TRANSLATE_MODEL, "schedule");
+    return parseScheduleJson(res.data?.choices?.[0]?.message?.content);
+  } catch (e) {
+    console.error("行程抽取失敗:", e.response?.data?.error?.message || e.message);
+    return [];
+  }
+}
+
+/**
+ * 收一則訊息。先用 regex 篩掉沒有日期的（多數訊息），剩下的才付錢給 LLM。
+ *
+ * 全程安靜，不回任何訊息 —— 使用者要的是「久了會忘記」的提醒，
+ * 不是每則訊息都被機器人覆述一遍。
+ */
+async function recordScheduleFromMessage(gid, text, messageId) {
+  if (!looksLikeScheduleMessage(text)) return 0;
+
+  const todayYMD = taipeiYMD();
+  const raw = await extractScheduleItems(text, todayYMD);
+  if (!raw.length) return 0;
+
+  const st = getScheduleState(gid);
+  let changed = 0;
+
+  for (const r of raw) {
+    const item = normalizeScheduleItem(r, todayYMD, text, messageId);
+    if (!item) continue;
+    // 同一個人的同一類事項，新的蓋掉舊的 —— 使用者要的「重複以最新為主」
+    st.items.set(scheduleItemKey(item), item);
+    changed++;
+  }
+
+  if (changed) {
+    console.log(`🗓️ 記錄行程 ${changed} 筆：`, gid,
+      raw.map(r => `${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`).join("、"));
+    await persistSchedule(gid);
+  }
+  return changed;
+}
+
+/*
+  LINE 單則文字上限 5000 字。超過時刻意「截斷 + 指到後台」而不是分段送，
+  因為 sendLongText 第二則之後只能用 push，而 push 是按群組人數計費的。
+*/
+const DIGEST_MAX_CHARS = 4500;
+
+function clampDigest(text, total) {
+  if (text.length <= DIGEST_MAX_CHARS) return text;
+  const cut = text.slice(0, DIGEST_MAX_CHARS);
+  const lastBreak = cut.lastIndexOf("\n");
+  return (lastBreak > 0 ? cut.slice(0, lastBreak) : cut) +
+    `\n\n⋯⋯ 共 ${total} 筆，其餘請至後台查看`;
+}
+
+/**
+ * 只用 reply 送出。送不出去就回 false，呼叫端不會標記成已發，下次有人講話再試。
+ *
+ * 不用 safeReplyOrPush：那支在 reply 失敗時會改用 push，而 push 按群組人數計費，
+ * 輕用量一個月只有 200 則，一個 14 人群組的彙整就吃掉 14 則。
+ */
+async function sendDigestReply(replyToken, gid, text) {
+  try {
+    await client.replyMessage(replyToken, buildTextMessage(text));
+    return true;
+  } catch (e) {
+    console.error("彙整 reply 失敗:", gid, e.response?.data || e.message);
+    if (DIGEST_ALLOW_PUSH) {
+      try {
+        await client.pushMessage(gid, buildTextMessage(text));
+        console.warn("⚠️ 彙整改用 push 送出，已計入 LINE 額度:", gid);
+        return true;
+      } catch (e2) {
+        console.error("彙整 push 也失敗:", gid, e2.response?.data || e2.message);
+      }
+    }
+    return false;
+  }
+}
+
+/** 該發就發。回傳是否真的送出了東西 */
+async function maybeSendDigest(gid, replyToken) {
+  if (!replyToken) return false;
+
+  const st = getScheduleState(gid);
+  const now = new Date();
+  const todayYMD = taipeiYMD(now);
+  const cfg = {
+    weeklyDow: DIGEST_WEEKLY_DOW,
+    hour: DIGEST_HOUR,
+    maxPendingDays: DIGEST_MAX_PENDING_DAYS
+  };
+
+  // 過期太久的直接標記成已發，避免下次又被判定成待發
+  const skip = overdueKeysToSkip(st, now, cfg);
+  if (Object.keys(skip).length) {
+    Object.assign(st, skip);
+    await persistSchedule(gid);
+  }
+
+  const kind = dueDigestKind(st, now, cfg);
+  if (!kind) return false;
+
+  // 先清掉過期項目，彙整內容才是當下正確的
+  const [kept, dropped] = pruneExpired(Object.fromEntries(st.items), todayYMD);
+  if (dropped) st.items = kept;
+
+  const total = st.items.size;
+  const body = kind === "monthly"
+    ? buildMonthlyDigest(st.items, todayYMD)
+    : buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS);
+
+  /*
+    沒有任何項目時不送空彙整，但「這一期」仍然標記成已發，
+    否則接下來每一則訊息都會重跑一次判斷。
+  */
+  if (!body) {
+    if (kind === "monthly") st.lastMonthlyKey = lastPassedMonthly(now, DIGEST_HOUR).key;
+    else st.lastWeeklyKey = lastPassedWeekly(now, DIGEST_WEEKLY_DOW, DIGEST_HOUR);
+    await persistSchedule(gid);
+    return false;
+  }
+
+  const ok = await sendDigestReply(replyToken, gid, clampDigest(body, total));
+  if (!ok) return false;
+
+  if (kind === "monthly") {
+    st.lastMonthlyKey = lastPassedMonthly(now, DIGEST_HOUR).key;
+    /*
+      月底剛好撞到週五時，週五那份也一起標記成已發 ——
+      兩份內容相同，只差排法，連發兩則是洗版。
+    */
+    const weeklyYMD = lastPassedWeekly(now, DIGEST_WEEKLY_DOW, DIGEST_HOUR);
+    if (weeklyYMD === todayYMD) st.lastWeeklyKey = weeklyYMD;
+  } else {
+    st.lastWeeklyKey = lastPassedWeekly(now, DIGEST_WEEKLY_DOW, DIGEST_HOUR);
+  }
+
+  console.log(`📋 已送出${kind === "monthly" ? "月底" : "週五"}彙整：`, gid, `${total} 筆`);
+  await persistSchedule(gid);
+  return true;
+}
+
+/**
+ * 行程群組的訊息入口。
+ *
+ * 順序是「先記錄、後彙整」—— 這樣使用者在週五下午貼的那則，
+ * 本身就會出現在同一次送出的彙整裡，不必等下週。
+ */
+async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
+  try {
+    await recordScheduleFromMessage(gid, text, messageId);
+  } catch (e) {
+    console.error("行程記錄失敗:", gid, e.message);
+  }
+  try {
+    await maybeSendDigest(gid, replyToken);
+  } catch (e) {
+    console.error("行程彙整失敗:", gid, e.message);
+  }
+  return null;
+}
+
 async function handleEvent(event) {
   const gid = event.source?.groupId || null;
   const uid = event.source?.userId || null;
@@ -4515,6 +5321,22 @@ async function handleEvent(event) {
       return null;
     }
 
+    /*
+      行程彙整群組（已綁定、但沒設翻譯語言）走另一條路。
+
+      放在 dispatchTranslation 之前就 return，但兩者其實互斥 ——
+      dispatchTranslation 開頭本來就會因為沒有語言設定而直接 return null。
+      寫成明確的分流是為了讓人一眼看出這類群組走的是哪一條。
+    */
+    if (isScheduleGroup(gid)) {
+      return handleScheduleMessage({
+        gid,
+        replyToken,
+        text: rawText,
+        messageId: event.message.id
+      });
+    }
+
     return dispatchTranslation({
       gid, uid, replyToken,
       message: event.message,
@@ -4554,7 +5376,8 @@ Promise.all([
   loadIndustry(),
   loadIndustryMaster(),
   loadJoinedGroups(),
-  loadDeletedGroups()
+  loadDeletedGroups(),
+  loadGroupSchedules()
 ]).then(() => {
   const PORT = process.env.PORT || 3000;
   const server = app.listen(PORT, () => {
