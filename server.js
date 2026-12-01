@@ -4410,8 +4410,15 @@ function looksLikeScheduleMessage(text = "") {
 
 /* ── LLM 抽取 ─────────────────────────────────────────────── */
 
+/*
+  類型同時也是去重的一部分（鍵是 公司|姓名|類型），所以「同一個人會同時存在
+  好幾筆」的東西必須是不同的類型，否則後來的會把先前的蓋掉。
+
+  來回機票就是這樣踩到的：去程和回程都標成「班機」，結果回程覆蓋掉去程，
+  一則訊息寫了兩張機票卻只剩一筆。來回票是常態不是特例，所以拆成 去程／回程。
+*/
 const SCHEDULE_CATEGORIES = [
-  "承接", "驗證", "開票期限", "班機", "出境", "返鄉",
+  "承接", "驗證", "開票期限", "去程", "回程", "班機", "出境", "返鄉",
   "轉出到期", "結算", "滿年資", "體檢", "居留證", "其他"
 ];
 
@@ -4430,6 +4437,8 @@ function buildScheduleExtractPrompt(todayYMD) {
 company   公司／工廠名稱，例如 聚隆、美傢、欽大、日大、善德。訊息沒提到就留空字串。
 person    移工姓名，用訊息裡出現的寫法（中文姓名優先）。沒有就留空字串。
 category  必須是以下其中之一：${SCHEDULE_CATEGORIES.join("、")}
+          同一則訊息出現兩張機票時（來回票），較早的那張是「去程」、較晚的是「回程」，
+          不要兩張都標成「班機」。只有一張、又看不出方向時才用「班機」。
 startDate 開始日期。單一日期時與 endDate 相同。
 endDate   結束日期。
 dateText  給人看的原始日期寫法，保留訊息中的表達方式。
@@ -4458,8 +4467,9 @@ detail    10 個字以內的事項描述。
 
 # 範例
 訊息「聚隆-那塔朋　機票+接送:18100　10/16 CI831 0925-1210　11/08 CI834 1055-1525　開票期限:10/12 1200」
-→ 三筆：班機 10/16、班機 11/08、開票期限 10/12。
+→ 三筆：去程 10/16（CI831）、回程 11/08（CI834）、開票期限 10/12。
   18100 是金額、0925-1210 是航班時間，都不是日期。
+  兩張機票一定要分成「去程」和「回程」，不可以都標成「班機」。
 
 訊息「聚隆黎青松 2026-12-24 滿12年，要出境　預計工作到12/18　12/21結算　12/22或12/23班機出境」
 → 四筆：滿年資 12/24、其他(工作到) 12/18、結算 12/21、出境 12/22–12/23。
@@ -4759,12 +4769,24 @@ const groupSchedules = new Map(); // gid → { items: Map, lastWeeklyKey, lastMo
 
 async function loadGroupSchedules() {
   const snapshot = await db.collection("groupSchedules").get();
+  const now = new Date();
+
+  /*
+    沒有紀錄過的期別補成「最近一次該發的時間點」，而不是留 null。
+
+    留 null 代表「從來沒發過」，補發機制會判定它待發而立刻送出 ——
+    一個今天才建立的群組因此會馬上收到一份上個月底的彙整。
+    在這裡補，既修好新群組，也修好已經存著 null 的舊資料。
+
+    只補 null。本來就有值的不要動，否則每次重新部署都會把
+    真正待發的那一期抹掉。
+  */
   snapshot.forEach(doc => {
     const d = doc.data() || {};
     groupSchedules.set(doc.id, {
       items: new Map(Object.entries(d.items || {})),
-      lastWeeklyKey: d.lastWeeklyKey || null,
-      lastMonthlyKey: d.lastMonthlyKey || null,
+      lastWeeklyKey: d.lastWeeklyKey || lastPassedWeekly(now, DIGEST_WEEKLY_DOW, DIGEST_HOUR),
+      lastMonthlyKey: d.lastMonthlyKey || lastPassedMonthly(now, DIGEST_HOUR).key,
       mode: d.mode || "auto"
     });
   });
@@ -4773,10 +4795,22 @@ async function loadGroupSchedules() {
 
 function getScheduleState(gid) {
   if (!groupSchedules.has(gid)) {
+    /*
+      新群組的兩個「上次發送」一開始就設成「最近一次該發的時間點」，
+      不是 null。
+
+      設 null 的話，剛綁定的群組會被判定成「上一次的彙整還沒發」而立刻補送 ——
+      12/1 綁定的群組馬上收到一份「月底行程總覽」，但它在 11 月底根本還不存在，
+      而且一筆資料都還沒有。使用者看到的是「我貼一則訊息就回我一份彙整」。
+
+      補發機制本身要留（週五傍晚沒人講話、週六才送出是正常的），
+      只是不補發這個群組誕生之前的期別。
+    */
+    const now = new Date();
     groupSchedules.set(gid, {
       items: new Map(),
-      lastWeeklyKey: null,
-      lastMonthlyKey: null,
+      lastWeeklyKey: lastPassedWeekly(now, DIGEST_WEEKLY_DOW, DIGEST_HOUR),
+      lastMonthlyKey: lastPassedMonthly(now, DIGEST_HOUR).key,
       mode: "auto"
     });
   }
@@ -4863,11 +4897,31 @@ async function recordScheduleFromMessage(gid, text, messageId) {
   const st = getScheduleState(gid);
   let changed = 0;
 
+  /*
+    「新的蓋掉舊的」只對「後來的訊息更新先前的訊息」成立。
+
+    同一則訊息裡冒出相同的鍵，意思完全不同 —— 那是兩件不同的事被分到同一類，
+    不是更新。來回機票就這樣掉過一筆：去程和回程都被標成「班機」，
+    回程把去程蓋掉，使用者貼了兩張票只看到一張。
+
+    類型清單已經拆出 去程／回程，但模型仍可能標錯，所以這裡再擋一層：
+    同一則訊息內撞鍵就把日期併進鍵裡，兩筆都留著。寧可多一筆讓人刪，
+    也不要安靜地少一筆 —— 少掉的那筆沒有人會發現。
+  */
+  const seenInThisMessage = new Set();
+
   for (const r of raw) {
     const item = normalizeScheduleItem(r, todayYMD, text, messageId);
     if (!item) continue;
-    // 同一個人的同一類事項，新的蓋掉舊的 —— 使用者要的「重複以最新為主」
-    st.items.set(scheduleItemKey(item), item);
+
+    let key = scheduleItemKey(item);
+    if (seenInThisMessage.has(key)) {
+      key = `${key}|${item.startDate}`;
+      console.warn("⚠️ 同一則訊息有重複的行程鍵，改以日期區分：", key);
+    }
+    seenInThisMessage.add(key);
+
+    st.items.set(key, item);
     changed++;
   }
 
