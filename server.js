@@ -4703,46 +4703,110 @@ function formatSubject(item) {
   return item.company || item.person || "（未標示）";
 }
 
-/**
- * 一行：日期　主體　事項
- *
- * 單一日期一律用「12/22（二）」的統一格式，掃清單時對得整齊，而且有星期可看。
- * 區間和二擇一才用原文 —— 「8/24–8/31」「12/22或12/23」帶的資訊是
- * 單一日期表達不出來的，這時忠實呈現比整齊重要。
- */
-function formatScheduleLine(item, currentYear = null) {
-  /*
-    區間用原文（「8/24–8/31」「12/22或12/23」），但原文沒有年份，
-    排在明年的區間會看起來像排錯位置 —— 所以跨年時自己補上年份前綴。
-  */
-  const startYear = Number(item.startDate.slice(0, 4));
-  const yearPrefix = currentYear && startYear !== currentYear ? `${startYear}/` : "";
-
-  const date = item.startDate === item.endDate
-    ? formatDisplayDate(item.startDate, currentYear)
-    : (item.dateText
-        ? `${yearPrefix}${item.dateText}`
-        : `${formatDisplayDate(item.startDate, currentYear)}–${formatDisplayDate(item.endDate, currentYear)}`);
-  /*
-    類型要顯示出來。少了它，來回機票在依日期排的清單裡長得一模一樣
-    （「善德-裴文雄　CI791」「善德-裴文雄　CI792」），看不出哪張是出境哪張是入境。
-
-    「其他」沒有資訊量就不印；detail 已經含有類型字樣時也不重複印，
-    避免「期滿　期滿」這種。
-  */
-  const parts = [date, formatSubject(item)];
-  if (item.category && item.category !== "其他") parts.push(item.category);
-  if (item.detail && !item.detail.includes(item.category)) parts.push(item.detail);
-  return "　" + parts.join("　");
-}
-
+/** 依開始日排序；同一天再依主體名稱，讓每次輸出的順序一致 */
 function sortByStart(a, b) {
   if (a.startDate !== b.startDate) return a.startDate < b.startDate ? -1 : 1;
   return formatSubject(a).localeCompare(formatSubject(b), "zh-Hant");
 }
 
+/*
+  LINE 直式氣泡大約容得下 20 個全形字。超過就換行，而換行後的續行會貼齊
+  最左邊 —— 「BR397 0915-1135」掉到下一行頂格，整個清單的欄位就斷掉了，
+  看起來像亂碼。所以排版前先量寬度，自己決定在哪裡斷。
+*/
+const DIGEST_LINE_WIDTH = 20;
+
+function displayWidth(text = "") {
+  let n = 0;
+  for (const ch of String(text)) {
+    n += /[\u2E80-\u9FFF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u3000-\u303F]/.test(ch) ? 1 : 0.5;
+  }
+  return n;
+}
+
+const WD_SHORT = ["日", "一", "二", "三", "四", "五", "六"];
+
+/** 「1/26（二）」，跨年才補年份 */
+function formatDateHead(ymd, currentYear = null, withYear = false) {
+  const d = new Date(ymd + "T00:00:00Z");
+  if (Number.isNaN(d.getTime())) return ymd;
+  const y = d.getUTCFullYear();
+  const prefix = withYear || (currentYear && y !== currentYear) ? `${y}/` : "";
+  return `${prefix}${d.getUTCMonth() + 1}/${d.getUTCDate()}（${WD_SHORT[d.getUTCDay()]}）`;
+}
+
 /**
- * 週五彙整：依日期排序，近期的獨立成一段放最上面。
+ * 把一批項目依日期分段推進輸出。
+ *
+ *   ・同一天只印一次日期，底下用「・」列出該日的事項
+ *     （2/22 有四個人期滿，原本是四行各自重複「2027/2/22（一）」）
+ *   ・開啟 withMonthHeaders 時插入月份標題，行內的日期就只要 M/D
+ *     （每行開頭都掛著「2027/」是最明顯的雜訊來源）
+ *   ・細節（班機號＋時間）塞不進同一行時，自己折到下一行並縮排，
+ *     變成刻意的層次而不是被擠出來的斷行
+ */
+function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = true) {
+  const byDate = new Map();
+  for (const it of items) {
+    if (!byDate.has(it.startDate)) byDate.set(it.startDate, []);
+    byDate.get(it.startDate).push(it);
+  }
+
+  let currentMonth = null;
+
+  for (const [date, group] of byDate) {
+    if (withMonthHeaders) {
+      const [y, m] = date.split("-").map(Number);
+      const label = `${y}年${m}月`;
+      if (label !== currentMonth) {
+        out.push("", `━━ ${label} ━━`);
+        currentMonth = label;
+      }
+    }
+
+    /*
+      有月份標題時就不要再印年份 —— 標題已經寫著「2027年1月」，
+      每行再掛一次「2027/」正是原本最明顯的雜訊。
+      傳 null 代表「一律不加年份前綴」。
+    */
+    const head = formatDateHead(date, withMonthHeaders ? null : thisYear, false);
+
+    for (let i = 0; i < group.length; i++) {
+      const item = group[i];
+
+      // 區間（返鄉 8/24–8/31）只有起日能拿來分組，結束日補在事項後面
+      const span = item.endDate && item.endDate !== item.startDate
+        ? `　至 ${formatDateHead(item.endDate, withMonthHeaders ? null : thisYear, false).replace(/（.）$/, "")}`
+        : "";
+
+      const body = [formatSubject(item)];
+      // 已經在【類型】標題底下時不要每行再寫一次類型
+      if (showCategory && item.category && item.category !== "其他") body.push(item.category);
+
+      // 同一天的第二筆開始不再重複日期，改用「・」接續
+      const lead = group.length === 1
+        ? `${head}　`
+        : (i === 0 ? (out.push(head), "・") : "・");
+
+      let line = lead + body.join("　") + span;
+
+      const detail = item.detail && !item.detail.includes(item.category)
+        ? item.detail
+        : "";
+
+      if (detail && displayWidth(line + "　" + detail) <= DIGEST_LINE_WIDTH) {
+        line += "　" + detail;
+        out.push(line);
+      } else {
+        out.push(line);
+        if (detail) out.push(`　　${detail}`);
+      }
+    }
+  }
+}
+
+/**
+ * 週五彙整：近期獨立成一段放最上面，其餘依月份分段。
  *
  * 分段的理由：內容是「全部未過期」，累積起來可能橫跨半年幾十筆，
  * 快到期的那筆混在中間就等於沒提醒到 —— 而「久了會忘記」正是這個功能的目的。
@@ -4750,23 +4814,74 @@ function sortByStart(a, b) {
 function buildWeeklyDigest(items, todayYMD, soonDays) {
   const list = [...items.values()].sort(sortByStart);
   if (list.length === 0) return null;
-  const thisYear = Number(todayYMD.slice(0, 4));
 
+  const thisYear = Number(todayYMD.slice(0, 4));
   const soon = [];
   const later = [];
   for (const it of list) {
-    const d = daysBetween(todayYMD, it.startDate);
-    (d <= soonDays ? soon : later).push(it);
+    (daysBetween(todayYMD, it.startDate) <= soonDays ? soon : later).push(it);
   }
 
-  const lines = [`📋 行程彙整　共 ${list.length} 筆`];
+  const out = [`📋 行程彙整　共 ${list.length} 筆`];
+
   if (soon.length) {
-    lines.push("", `⚠️ ${soonDays} 天內`);
-    soon.forEach(it => lines.push(formatScheduleLine(it, thisYear)));
+    out.push("", `⚠️ ${soonDays} 天內`);
+    // 近期全部落在同一兩週內，再插月份標題只是多餘的分隔
+    pushDateGroups(out, soon, thisYear, false);
   }
+
   if (later.length) {
-    lines.push("", "📅 之後");
-    later.forEach(it => lines.push(formatScheduleLine(it, thisYear)));
+    pushDateGroups(out, later, thisYear, true);
+  }
+
+  return out.join("\n");
+}
+
+/**
+ * 依「人」彙整：一個移工底下列出他全部的行程。
+ *
+ * 依日期排的清單適合問「接下來要做什麼」，但同一個移工的行程會散在各處 ——
+ * 杜友堅的「工作到／結算／驗證／出境」橫跨四個日期，要往回翻才拼得起來。
+ * 處理某一個人的事情時，這個檢視一眼就看得完。
+ */
+function buildPersonDigest(items, todayYMD) {
+  const list = [...items.values()];
+  if (list.length === 0) return null;
+
+  const bySubject = new Map();
+  for (const it of list) {
+    const k = formatSubject(it);
+    if (!bySubject.has(k)) bySubject.set(k, []);
+    bySubject.get(k).push(it);
+  }
+
+  // 依各人最近的一筆排序，快到期的人排前面
+  const ordered = [...bySubject.entries()].sort((a, b) => {
+    const ea = a[1].reduce((m, x) => (x.startDate < m ? x.startDate : m), "9999");
+    const eb = b[1].reduce((m, x) => (x.startDate < m ? x.startDate : m), "9999");
+    return ea < eb ? -1 : ea > eb ? 1 : a[0].localeCompare(b[0], "zh-Hant");
+  });
+
+  const thisYear = Number(String(todayYMD || "").slice(0, 4)) || null;
+  const lines = [`📋 行程彙整（依人）　共 ${list.length} 筆`];
+
+  for (const [subject, group] of ordered) {
+    lines.push("", `【${subject}】`);
+    for (const it of group.sort(sortByStart)) {
+      const span = it.endDate && it.endDate !== it.startDate
+        ? `　至 ${formatDateHead(it.endDate, thisYear, false).replace(/（.）$/, "")}`
+        : "";
+      const cat = it.category && it.category !== "其他" ? `　${it.category}` : "";
+      const line = `${formatDateHead(it.startDate, thisYear, false)}${cat}${span}`;
+
+      const detail = it.detail && !it.detail.includes(it.category) ? it.detail : "";
+      if (detail && displayWidth(line + "　" + detail) <= DIGEST_LINE_WIDTH) {
+        lines.push(line + "　" + detail);
+      } else {
+        lines.push(line);
+        if (detail) lines.push(`　　${detail}`);
+      }
+    }
   }
   return lines.join("\n");
 }
@@ -4795,7 +4910,12 @@ function buildMonthlyDigest(items, todayYMD, title = "📋 月底行程總覽") 
   const lines = [`${title}　共 ${list.length} 筆`];
   for (const cat of ordered) {
     lines.push("", `【${cat}】`);
-    byCategory.get(cat).sort(sortByStart).forEach(it => lines.push(formatScheduleLine(it, thisYear)));
+    /*
+      分類底下仍然依日期分段。同一類裡同一天有好幾個人是常態
+      （2/22 四個人期滿），日期印一次就好。
+      這裡不再插月份標題 —— 已經有【類型】當標題，再加一層會太碎。
+    */
+    pushDateGroups(lines, byCategory.get(cat).sort(sortByStart), thisYear, false, false);
   }
   return lines.join("\n");
 }
@@ -5196,7 +5316,7 @@ async function maybeSendDigest(gid, replyToken) {
  * 沒有任何記錄時也要回一句話。使用者是自己打指令來的，
  * 一片安靜會被當成機器人壞了 —— 這跟「別人亂按不要有反應」是兩回事。
  */
-async function sendDigestOnDemand({ gid, replyToken, byCategory }) {
+async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
   const st = getScheduleState(gid);
   const todayYMD = taipeiYMD();
 
@@ -5212,12 +5332,13 @@ async function sendDigestOnDemand({ gid, replyToken, byCategory }) {
     return null;
   }
 
-  const body = byCategory
-    ? buildMonthlyDigest(st.items, todayYMD, "📋 行程彙整（依分類）")
-    : buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS);
+  const body =
+    view === "分類" ? buildMonthlyDigest(st.items, todayYMD, "📋 行程彙整（依分類）") :
+    view === "人"   ? buildPersonDigest(st.items, todayYMD) :
+                      buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS);
 
   await sendDigestReply(replyToken, gid, clampDigest(body, total));
-  console.log("📋 手動彙整：", gid, `${total} 筆`, byCategory ? "依分類" : "依日期");
+  console.log("📋 手動彙整：", gid, `${total} 筆`, view);
   return null;
 }
 
@@ -5530,13 +5651,13 @@ async function handleEvent(event) {
       而且必須排在下面那行「! 開頭就 return」之前 —— 排在後面的話
       指令會被那行吃掉，永遠進不到這裡。
     */
-    const digestCmd = rawText.trim().match(/^!彙整\s*(分類)?$/);
+    const digestCmd = rawText.trim().match(/^!彙整\s*(分類|人)?$/);
     if (digestCmd) {
       if (!isScheduleGroup(gid)) return null;
       return sendDigestOnDemand({
         gid,
         replyToken,
-        byCategory: Boolean(digestCmd[1])
+        view: digestCmd[1] || "date"
       });
     }
 
