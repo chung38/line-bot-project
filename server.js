@@ -6375,6 +6375,23 @@ function xmlEscape(s) {
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/**
+ * 記住這個工人的護照英文名和所屬公司。
+ *
+ * 行程記錄會隨日期過期，這份不會 —— 講過一次之後就不該再問第二次。
+ * 只覆蓋有值的欄位，免得後來一次沒帶公司就把先前記的洗掉。
+ */
+async function rememberWorker(gid, person, { englishName = "", company = "" }) {
+  if (!person || (!englishName && !company)) return;
+  const payload = { gid, person, updatedAt: Date.now() };
+  if (englishName) payload.englishName = String(englishName).toUpperCase();
+  if (company) payload.company = company;
+  await db.collection("workerNames")
+    .doc(`${safeFieldKey(gid)}__${safeFieldKey(person)}`)
+    .set(payload, { merge: true })
+    .catch(e => console.error("記住工人資料失敗:", e.message));
+}
+
 /** 刪掉某個群組所有的通知書連結與索引 */
 async function purgeGroupNotices(gid) {
   let removed = 0;
@@ -6473,6 +6490,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     .doc(`${safeFieldKey(gid)}__${safeFieldKey(name)}`).get()
     .catch(() => null);
   const onTicket = saved?.exists ? (saved.data().englishName || "") : "";
+  const rememberedCompany = saved?.exists ? (saved.data().company || "") : "";
 
   let englishName = typed || onTicket;
 
@@ -6500,7 +6518,8 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     const waiting = pend?.tickets?.length ? pend.tickets[pend.tickets.length - 1] : null;
     if (waiting) {
       const company = typedCompany ||
-        [...st.items.values()].find(x => x.person === name && x.company)?.company || "";
+        [...st.items.values()].find(x => x.person === name && x.company)?.company ||
+        rememberedCompany || "";
       if (!company) {
         return replyText(replyToken,
           `有一張還沒對到人的機票${waiting.passenger ? `（${waiting.passenger}）` : ""}。\n` +
@@ -6623,13 +6642,16 @@ async function commitTicket(gid, ticket, caption, messageId) {
   for (const it of items) st.items.set(scheduleItemKey(it), it);
   await persistSchedule(gid, st);
 
-  // 護照英文名記起來，之後打 !通知書 就不用再輸入
-  if (ticket.passenger) {
-    await db.collection("workerNames")
-      .doc(`${safeFieldKey(gid)}__${safeFieldKey(caption.person)}`)
-      .set({ gid, person: caption.person, englishName: ticket.passenger.toUpperCase(), updatedAt: Date.now() })
-      .catch(e => console.error("存英文名失敗:", e.message));
-  }
+  /*
+    護照英文名和公司都記起來。
+
+    行程記錄會過期，過期之後「裴氏紅是聚泰的」這件事就沒人知道了，
+    下次又要重問一次 —— 可是人早就講過了。這份是永久的。
+  */
+  await rememberWorker(gid, caption.person, {
+    englishName: ticket.passenger || "",
+    company: caption.company || ""
+  });
   console.log(`🎫 機票配對成功：${gid} ${caption.company}-${caption.person} ${items.length} 筆`);
   return { items, caption, ticket };
 }
@@ -6768,9 +6790,9 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
       if (pend.tickets.length === 1 && pend.tickets[0].passenger) {
         const person = rec.people[0];
         const passport = pend.tickets[0].passenger.toUpperCase();
-        await db.collection("workerNames")
-          .doc(`${safeFieldKey(gid)}__${safeFieldKey(person)}`)
-          .set({ gid, person, englishName: passport, updatedAt: Date.now() });
+        const co = [...getScheduleState(gid).items.values()]
+          .find(x => x.person === person && x.company)?.company || "";
+        await rememberWorker(gid, person, { englishName: passport, company: co });
         pend.tickets = [];
         await savePendingTickets(gid, pend);
         console.log(`🎫 護照名已對上：${gid} ${person} = ${passport}`);
