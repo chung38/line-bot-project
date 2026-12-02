@@ -4960,6 +4960,43 @@ function scheduleItemKey(item) {
 */
 const LEGACY_CATEGORY_RENAMES = { 去程: "出境", 回程: "入境" };
 
+/**
+ * 把「沒有公司」的孤兒記錄併回同一個人有公司的那筆。
+ *
+ * 成因：第一則寫「善德黃文中…」，改期時只寫「黃文中改訂1/6…」。
+ * 鍵是 公司|姓名|類別，所以會變成 善德|黃文中|出境 和 |黃文中|出境 兩筆，
+ * 彙整上同一個人出現兩個互相矛盾的日期，而沒有公司的那筆也產不出通知書。
+ *
+ * 新進來的訊息已經會自己補公司，但先前存壞的要在載入時收拾乾淨，
+ * 不然它會一直賴到過期為止。保留比較新的那一筆內容，掛在有公司的鍵底下。
+ */
+function mergeCompanylessDuplicates(items) {
+  const fixes = [];
+  for (const [key, v] of items) {
+    if (v.company || !v.person) continue;
+
+    let host = null, hostKey = null;
+    for (const [k2, v2] of items) {
+      if (k2 === key) continue;
+      if (v2.person === v.person && v2.category === v.category && v2.company) {
+        host = v2; hostKey = k2; break;
+      }
+    }
+    if (!host) continue;
+
+    // 兩筆講同一件事，留比較新的內容，但要掛在有公司的那把鍵上
+    const winner = (v.updatedAt || 0) >= (host.updatedAt || 0) ? v : host;
+    fixes.push({ dropKey: key, hostKey, value: { ...winner, company: host.company } });
+  }
+
+  for (const f of fixes) {
+    items.delete(f.dropKey);
+    items.set(f.hostKey, f.value);
+    console.log(`🏭 合併沒寫公司的重複記錄：${f.dropKey} → ${f.hostKey}`);
+  }
+  return fixes.length;
+}
+
 function migrateLegacyCategories(items) {
   /*
     鍵本身也含類型（「善德|裴文雄|回程」），所以只改欄位不改鍵的話，
@@ -5554,6 +5591,7 @@ async function loadGroupSchedules() {
     const items = new Map(Object.entries(d.items || {}));
     migratedTotal += migrateLegacyCategories(items);
     mergedTotal += mergeExistingFlightDuplicates(items);
+    mergedTotal += mergeCompanylessDuplicates(items);
 
     groupSchedules.set(doc.id, {
       items,
