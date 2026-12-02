@@ -4821,8 +4821,9 @@ pickup      接機／派車時間，格式 YYYY/MM/DD HH:MM-HH:MM。
 }
 
 /** 從模型回應裡挖出 JSON —— 模型偶爾會加上說明文字或程式碼框 */
-function parseScheduleJson(raw) {
-  if (!raw) return [];
+/** 把模型回的東西剝成物件。拿不到就回 null。 */
+function parseLlmJson(raw) {
+  if (!raw) return null;
   let s = String(raw).trim();
 
   // 去掉 ```json ... ``` 外框
@@ -4831,14 +4832,25 @@ function parseScheduleJson(raw) {
   // 抓第一個 { 到最後一個 }
   const start = s.indexOf("{");
   const end = s.lastIndexOf("}");
-  if (start < 0 || end <= start) return [];
+  if (start < 0 || end <= start) return null;
 
   try {
-    const parsed = JSON.parse(s.slice(start, end + 1));
-    return Array.isArray(parsed?.items) ? parsed.items : [];
+    return JSON.parse(s.slice(start, end + 1));
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * 行程抽取專用：只取 items 陣列。
+ *
+ * 注意這支「一定回陣列」，所以不能拿去讀機票那種 {"isTicket":…} 的回傳 ——
+ * 那會靜靜地回 []，看起來像模型沒認出東西，其實是解析層就丟掉了。
+ * 要通用的解析請用 parseLlmJson。
+ */
+function parseScheduleJson(raw) {
+  const parsed = parseLlmJson(raw);
+  return Array.isArray(parsed?.items) ? parsed.items : [];
 }
 
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -5072,7 +5084,13 @@ const NOTICE_BLANK = "　".repeat(8);
 // 機票圖辨識
 const TICKET_OCR_ENABLED = process.env.TICKET_OCR_ENABLED !== "false";
 const TICKET_MAX_BYTES = Number(process.env.TICKET_MAX_BYTES ?? 6 * 1024 * 1024);
-const TICKET_DOWNLOAD_TIMEOUT_MS = Number(process.env.TICKET_DOWNLOAD_TIMEOUT_MS ?? 20000);
+const TICKET_DOWNLOAD_TIMEOUT_MS = Number(process.env.TICKET_DOWNLOAD_TIMEOUT_MS ?? 12000);
+/*
+  辨識給自己的逾時，不共用翻譯那個 20 秒 —— 一整頁機票截圖看起來比翻一句話慢得多。
+  但 LINE 的 reply token 只有 60 秒，下載 12 秒 + 辨識 40 秒還留得下回覆的時間；
+  再放寬就會變成「辨識成功了，但回不出去」，群組一樣什麼都看不到。
+*/
+const TICKET_TIMEOUT_MS = Number(process.env.TICKET_TIMEOUT_MS ?? 40000);
 // 圖和說明文字是分開兩則訊息，要在這個時間內配對
 const TICKET_PAIR_WINDOW_MS = Number(process.env.TICKET_PAIR_WINDOW_MS ?? 30 * 60 * 1000);
 // 單一群組每天最多辨識幾張，避免有人狂貼圖把錢燒掉
@@ -5957,7 +5975,16 @@ flights    每一段航程一筆，照圖上由上到下的順序。
 ・同一張票有去程和回程就輸出兩筆，不要漏掉第二筆。
 ・看不清楚或圖上沒有的欄位留空字串，絕對不要自己猜或補。`;
 
-/** 把圖送去辨識。這是整個功能唯一的 LLM 呼叫。 */
+/**
+ * 把圖送去辨識。這是整個功能唯一的 LLM 呼叫。
+ *
+ * 回傳刻意分三種，不要全部混成 null：
+ *   { ok:true,  ticket:{...} }  讀到機票
+ *   { ok:true,  ticket:null  }  讀得動，但這張不是機票
+ *   { ok:false, error:"..."  }  根本沒讀成（模型不支援看圖、金鑰錯、逾時…）
+ * 之前三種都回 null，群組裡什麼都不會發生，
+ * 結果是「還沒部署」「模型不會看圖」「這張不是機票」三件事從外面看一模一樣。
+ */
 async function extractTicketFromImage(buffer, mime = "image/jpeg") {
   try {
     const res = await axios.post(
@@ -5975,13 +6002,16 @@ async function extractTicketFromImage(buffer, mime = "image/jpeg") {
           }
         ]
       },
-      { headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` }, timeout: OPENAI_TIMEOUT_MS }
+      { headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` }, timeout: TICKET_TIMEOUT_MS }
     );
     recordTokenUsage(res.data?.usage, TICKET_MODEL, "ticket");
-    return normalizeTicket(parseScheduleJson(res.data?.choices?.[0]?.message?.content));
+    const raw = res.data?.choices?.[0]?.message?.content;
+    console.log(`🎫 辨識回傳（${TICKET_MODEL}）：`, String(raw || "").slice(0, 300));
+    return { ok: true, ticket: normalizeTicket(parseLlmJson(raw)) };
   } catch (e) {
-    console.error("機票辨識失敗:", e.response?.data?.error?.message || e.message);
-    return null;
+    const msg = e.response?.data?.error?.message || e.message;
+    console.error(`🎫 機票辨識失敗（${TICKET_MODEL}）:`, msg);
+    return { ok: false, error: msg };
   }
 }
 
@@ -6226,7 +6256,10 @@ async function replyText(replyToken, text) {
   try {
     await client.replyMessage(replyToken, buildTextMessage(text));
   } catch (e) {
-    console.error("通知書 reply 失敗:", e.response?.data || e.message);
+    // 最常見的是 reply token 過期（辨識跑太久）。那時候群組裡完全看不到東西，
+    // 所以 log 要寫清楚是「算好了但送不出去」，不然會以為功能根本沒跑。
+    console.error("⚠️ reply 失敗（內容已算出但送不出去）:",
+      e.response?.data || e.message, "｜要回的內容:", String(text).slice(0, 120));
   }
   return null;
 }
@@ -6285,6 +6318,15 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     englishName = saved?.exists ? (saved.data().englishName || "") : "";
   }
   if (!englishName) {
+    // 群組裡還有沒配對的機票時，要講的是「先打公司+姓名」，而不是叫人手打英文名
+    const pend = await loadPendingTickets(gid).catch(() => null);
+    if (pend?.tickets?.length) {
+      const t = pend.tickets[pend.tickets.length - 1];
+      return replyText(replyToken,
+        `有一張還沒對到人的機票${t.passenger ? `（${t.passenger}）` : ""}。\n` +
+        `請先打「公司+姓名」把它對起來，例如：\n　○○${name}離境班機\n` +
+        `對好之後再打 !通知書 ${name} 就可以了。`);
+    }
     return replyText(replyToken,
       `找不到「${name}」的護照英文名，請補在後面：\n!通知書 ${name} NGUYEN VAN A\n` +
       `（或在群組貼一次機票圖，之後就會自動帶入）`);
@@ -6436,23 +6478,39 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     return null;
   }
 
-  let ticket = null;
+  let out;
   try {
     const buf = await downloadLineImage(messageId);
-    ticket = await extractTicketFromImage(buf);
+    out = await extractTicketFromImage(buf);
   } catch (e) {
     console.error("機票圖處理失敗:", gid, e.message);
-    return null;
+    return replyText(replyToken, `⚠️ 機票圖讀不到：${e.message}`);
   }
 
   // 用掉的額度要算，不管認不認得出來 —— 錢已經花了
   st.count += 1;
   await savePendingTickets(gid, st);
-  if (!ticket) return null;   // 不是機票就安靜略過，不要在群組裡吵
 
-  const done = await tryPairTicket(gid, { ticket, messageId });
-  if (!done) return null;     // 等說明文字，先不講話
-  return replyText(replyToken, describeTicketResult(done));
+  // 真的壞掉要講。安靜失敗的話，根本分不出是壞了還是還沒部署
+  if (!out.ok) {
+    return replyText(replyToken,
+      `⚠️ 機票辨識失敗\n${String(out.error).slice(0, 120)}\n（模型 ${TICKET_MODEL}）`);
+  }
+  // 讀得動但不是機票：安靜略過，一般照片不該在群組裡被念
+  if (!out.ticket) return null;
+
+  const done = await tryPairTicket(gid, { ticket: out.ticket, messageId });
+  if (done) return replyText(replyToken, describeTicketResult(done));
+
+  // 讀到票但還沒有對應的說明文字：回報讀到什麼，順便講下一步要打什麼
+  const t = out.ticket;
+  const legs = t.flights.map(f =>
+    `${formatDisplayDate(f.date)}　${f.flightNo}` +
+    `${[f.depTime, f.arrTime].filter(Boolean).join("-") ? "　" + [f.depTime, f.arrTime].filter(Boolean).join("-") : ""}` +
+    `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}`);
+  return replyText(replyToken,
+    [`🎫 讀到機票${t.passenger ? `　${t.passenger}` : ""}`, ...legs, "",
+     "請接著打「公司+姓名」，例如：聚隆阮文劉離境班機"].join("\n"));
 }
 
 /** 配對成功後回一則，讓人當場看得到抓到什麼 */
