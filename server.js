@@ -4735,7 +4735,7 @@ function buildScheduleExtractPrompt(todayYMD) {
 
 # 輸出格式
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":""}]}
+{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":"","baggage":""}]}
 
 沒有任何可抽出的行程時輸出 {"items":[]}。
 
@@ -4767,6 +4767,9 @@ fare        機票費（含接送）的金額，只要數字，例如「機票+�
 pickup      接機／派車時間，格式 YYYY/MM/DD HH:MM-HH:MM。
             例「接機:01/25 15:00-16:00」→ 2027/01/25 15:00-16:00（年份用上面的日期規則推）。
             訊息沒寫就留空，不要自己從班機時間推算。
+baggage     托運行李限重的公斤數，只要數字。
+            「拖運20KG+手提7KG」→ 20（要托運那個，不是手提的 7）。
+            「行李20公斤」→ 20。廉航和一般航空不一樣，訊息沒寫就留空，不要自己填常見值。
 
 # 日期規則
 ・民國年要換算：114年=2025、115年=2026、116年=2027。
@@ -4908,6 +4911,8 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     // 金額只留數字再自己加千分位，避免 LLM 回「NT$22,600 元」這種混著符號的字串
     fare: isFlight ? (String(item.fare || "").replace(/[^\d]/g, "").slice(0, 9)) : "",
     pickup: isFlight ? String(item.pickup || "").trim().slice(0, 32) : "",
+    // 行李限重：廉航 20、一般航空多半 23，差一公斤就罰錢，不能用猜的
+    baggage: isFlight ? (String(item.baggage || "").replace(/[^\d]/g, "").slice(0, 3)) : "",
     sourceText: String(sourceText || "").slice(0, 500),
     messageId: messageId || null,
     updatedAt: Date.now()
@@ -5959,9 +5964,13 @@ async function downloadLineImage(messageId) {
 const TICKET_PROMPT = `你在看一張機票行程單（電子機票、訂位確認、登機證都算）的截圖。
 
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"isTicket":true,"passenger":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
+{"isTicket":true,"passenger":"","baggage":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
 
-不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","flights":[]}。
+不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","baggage":"","flights":[]}。
+
+baggage    托運行李限重的公斤數，只要數字，例如 20。
+           圖上常寫成 Baggage 20kg、Hành lý 20kg、托運 20KG。
+           那是托運的，不要抓手提（7kg）。看不到就留空字串。
 
 passenger  旅客的護照英文姓名，照圖上原樣，例如 NGUYEN, VAN LUU 或 BUI, THI HONG。
            只有這個欄位要英文，看不到就留空字串。
@@ -6039,7 +6048,11 @@ function normalizeTicket(raw) {
     .filter(f => f.date && f.flightNo)
     .sort((a, b) => a.date.localeCompare(b.date));
   if (!flights.length) return null;
-  return { passenger: String(raw.passenger || "").trim().slice(0, 60), flights };
+  return {
+    passenger: String(raw.passenger || "").trim().slice(0, 60),
+    baggage: String(raw.baggage || "").replace(/[^\d]/g, "").slice(0, 3),
+    flights
+  };
 }
 
 /**
@@ -6121,7 +6134,7 @@ function ticketToScheduleItems(ticket, company, person, todayYMD, sourceText, me
       dateText: formatDisplayDate(f.date),
       detail: `${f.flightNo} ${[f.depTime, f.arrTime].filter(Boolean).join("-")}`.trim(),
       destination, flightNo: f.flightNo, depTime: f.depTime, arrTime: f.arrTime,
-      fare: "", pickup: ""
+      fare: "", pickup: "", baggage: ticket.baggage || ""
     }, todayYMD, sourceText, messageId);
     if (item) out.push(item);
   });
@@ -6191,7 +6204,8 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
     */
     接機時間: (out.pickup || back?.pickup || "").trim() || NOTICE_BLANK,
     機票費含接送: formatFare(out.fare || back?.fare) || NOTICE_BLANK,
-    行李限重: String(NOTICE_DEFAULT_BAGGAGE),
+    // 訊息有寫就用寫的，沒寫才退回預設值
+    行李限重: String(out.baggage || back?.baggage || NOTICE_DEFAULT_BAGGAGE),
     開票期限: ""
   };
 
