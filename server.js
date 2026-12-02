@@ -6748,9 +6748,13 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
   }
   // 讀得動但不是機票：安靜略過，一般照片不該在群組裡被念
   if (!out.ticket) return null;
-  if (done) return replyText(replyToken, describeTicketResult(done));
+  /*
+    配對成功與否都只回這一則。
 
-  // 讀到票但還沒有對應的說明文字：回報讀到什麼，順便講下一步要打什麼
+    成功時原本會再回一次「已記錄」，但內容跟這則幾乎一樣，
+    群組裡等於同一張票被念兩遍。辨識結果才是真正要給人看的 ——
+    那是最可能出錯、而且只有人能發現錯的東西。
+  */
   const t = out.ticket;
   const legs = t.flights.map(f =>
     `${formatDisplayDate(f.date)}　${f.flightNo}` +
@@ -6762,18 +6766,6 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
      ...(t.hold ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書"] : [])].join("\n"));
 }
 
-/** 配對成功後回一則，讓人當場看得到抓到什麼 */
-function describeTicketResult({ items, caption, ticket }) {
-  const lines = [`🎫 已記錄　${caption.company}-${caption.person}`];
-  if (ticket.passenger) lines.push(`護照名　${ticket.passenger.toUpperCase()}`);
-  for (const it of items) {
-    lines.push(`${it.category}　${it.dateText}　${it.flightNo}` +
-      `${[it.depTime, it.arrTime].filter(Boolean).join("-") ? "　" + [it.depTime, it.arrTime].filter(Boolean).join("-") : ""}` +
-      `${it.destination ? "　→ " + it.destination : ""}`);
-  }
-  lines.push("", `要產通知書：!通知書 ${caption.person}`);
-  return lines.join("\n");
-}
 
 /**
  * 行程群組的訊息入口。
@@ -6792,10 +6784,8 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
     try {
       await loadCompanyMaster();
       const caption = parseTicketCaption(text);
-      if (caption) {
-        const done = await tryPairTicket(gid, { caption, messageId });
-        if (done) return replyText(replyToken, describeTicketResult(done));
-      }
+      // 配對成功不出聲：貼圖那則已經把讀到的內容回報過了
+      if (caption) await tryPairTicket(gid, { caption, messageId });
     } catch (e) {
       console.error("機票說明配對失敗:", gid, e.message);
     }
