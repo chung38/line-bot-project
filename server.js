@@ -5154,8 +5154,19 @@ const NOTICE_DEFAULT_BAGGAGE = Number(process.env.NOTICE_DEFAULT_BAGGAGE ?? 23);
 const NOTICE_LINK_GRACE_DAYS = Number(process.env.NOTICE_LINK_GRACE_DAYS ?? 3);
 // Render 的對外網址，例如 https://xxx.onrender.com（結尾不要斜線）
 const NOTICE_BASE_URL = String(process.env.NOTICE_BASE_URL || "").replace(/\/+$/, "");
-// 留白欄位填全形空格，列印出來才有地方手寫
-const NOTICE_BLANK = "　".repeat(8);
+/*
+  留白欄位填全形底線，不要用空白。
+
+  空白只有在「範本那一格本來就設了底線、而且不在段落結尾」時才看得到線。
+  像「機票費(含接送) NT$」那格剛好在段落最後，渲染器不會替行尾空白畫底線，
+  印出來就是一片空，根本看不出那裡要填東西。
+*/
+const NOTICE_BLANK = "＿".repeat(6);
+
+/** 這一格算不算有填？留白用的底線和空白都不算 */
+function isFilledField(v) {
+  return String(v ?? "").replace(/[\s＿_]/g, "").length > 0;
+}
 
 // 機票圖辨識
 const TICKET_OCR_ENABLED = process.env.TICKET_OCR_ENABLED !== "false";
@@ -6375,14 +6386,16 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
     });
   }
 
-  // 開票期限是既有的分類，群組講過就會有一筆
+  // 開票期限是既有的分類，群組講過就會有一筆。
+  // 沒講到也要留白 —— 空字串會讓那一行縮成「最後開票日為Thời hạn mở vé trước」，
+  // 中文和越南文黏在一起，看起來像檔案壞掉。
   const ticket = mine.find(x => x.category === "開票期限");
-  if (ticket) fields.開票期限 = formatDisplayDate(ticket.startDate);
+  fields.開票期限 = ticket ? formatDisplayDate(ticket.startDate) : NOTICE_BLANK;
 
   // 留白的那兩欄是講好的，不算缺漏；其餘空的要提醒
   const optional = new Set(["接機時間", "機票費含接送"]);
   const missing = Object.entries(fields)
-    .filter(([k, v]) => !String(v).trim() && !optional.has(k))
+    .filter(([k, v]) => !isFilledField(v) && !optional.has(k))
     .map(([k]) => k);
 
   return { fields, kind, nat: dest.nat, company: company.item, out, back, missing };
@@ -6634,13 +6647,13 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
       `　　 ${[f.回程班機起飛時間, f.回程班機抵達時間].filter(Boolean).join("-") || "（無時間）"}`
     );
   }
-  if (f.開票期限) lines.push(`開票期限 ${f.開票期限}`);
+  if (isFilledField(f.開票期限)) lines.push(`開票期限 ${f.開票期限}`);
   if (nameMismatch) lines.push(`⚠️ 機票上是「${nameMismatch}」，這份用你打的`);
-  if (f.接機時間.trim()) lines.push(`接機 ${f.接機時間.trim()}`);
-  if (f.機票費含接送.trim()) lines.push(`機票+接送 NT$${f.機票費含接送.trim()}`);
+  if (isFilledField(f.接機時間)) lines.push(`接機 ${f.接機時間.trim()}`);
+  if (isFilledField(f.機票費含接送)) lines.push(`機票+接送 NT$${f.機票費含接送.trim()}`);
 
   // 這兩欄沒抓到不擋，但要講清楚紙本上會是空的
-  const blank = ["接機時間", "機票費含接送"].filter(k => !f[k].trim());
+  const blank = ["接機時間", "機票費含接送"].filter(k => !isFilledField(f[k]));
   lines.push("");
   if (blank.length) lines.push(`${blank.join("、")}留白，請列印後手寫。`);
   if (r.missing.length) lines.push(`⚠ 抓不到：${r.missing.join("、")}`);
