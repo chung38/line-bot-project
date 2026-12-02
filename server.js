@@ -5709,6 +5709,28 @@ async function recordScheduleFromMessage(gid, text, messageId) {
     const item = normalizeScheduleItem(r, todayYMD, text, messageId);
     if (!item) continue;
 
+    /*
+      後續訊息常常省略公司：先打「善德黃文中…」，改期時只打「黃文中改訂1/6…」。
+
+      去重的鍵是 公司|姓名|類別，公司空著就變成另一把鑰匙，
+      結果是舊的那班沒有被蓋掉，同一個人出現兩筆互相矛盾的出境日期；
+      而且沒有公司就查不到全名，通知書根本產不出來。
+      所以補上這個人先前已經記過的公司。
+    */
+    if (!item.company && item.person) {
+      let inherited = null;
+      for (const v of st.items.values()) {
+        if (v.person === item.person && v.company &&
+            (!inherited || (v.updatedAt || 0) > (inherited.updatedAt || 0))) {
+          inherited = v;
+        }
+      }
+      if (inherited) {
+        item.company = inherited.company;
+        console.log(`🏭 「${item.person}」沒寫公司，沿用先前的「${item.company}」`);
+      }
+    }
+
     let key = scheduleItemKey(item);
     if (seenInThisMessage.has(key)) {
       key = `${key}|${item.startDate}`;
