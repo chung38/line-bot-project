@@ -5069,6 +5069,16 @@ const NOTICE_BASE_URL = String(process.env.NOTICE_BASE_URL || "").replace(/\/+$/
 // 留白欄位填全形空格，列印出來才有地方手寫
 const NOTICE_BLANK = "　".repeat(8);
 
+// 機票圖辨識
+const TICKET_OCR_ENABLED = process.env.TICKET_OCR_ENABLED !== "false";
+const TICKET_MAX_BYTES = Number(process.env.TICKET_MAX_BYTES ?? 6 * 1024 * 1024);
+const TICKET_DOWNLOAD_TIMEOUT_MS = Number(process.env.TICKET_DOWNLOAD_TIMEOUT_MS ?? 20000);
+// 圖和說明文字是分開兩則訊息，要在這個時間內配對
+const TICKET_PAIR_WINDOW_MS = Number(process.env.TICKET_PAIR_WINDOW_MS ?? 30 * 60 * 1000);
+// 單一群組每天最多辨識幾張，避免有人狂貼圖把錢燒掉
+const TICKET_DAILY_LIMIT = Number(process.env.TICKET_DAILY_LIMIT ?? 40);
+const TICKET_MODEL = process.env.TICKET_MODEL || TRANSLATE_MODEL;
+
 /*
   欄位之間用半形空格，不用全形。
 
@@ -5856,6 +5866,235 @@ function loadNoticeTemplate(nat, kind) {
   return buf;
 }
 
+/* ═══════════════════════ 機票圖辨識 ═══════════════════════
+ *
+ * 小姐的習慣是「貼一張機票截圖，下一則打『聚隆阮文劉離境班機』」。
+ * 機票上本來就有護照英文名和起降機場，所以讀得到圖的話，
+ * 她們連城市和英文名都不用打 —— 那兩樣正是最容易漏的。
+ *
+ * 圖和說明是兩則不同的訊息，所以先把圖存成「待配對」，
+ * 等說明文字進來再合併；順序顛倒（先打字後貼圖）也要能配對。
+ */
+
+/** 台灣的機場名稱，用來判斷這段航程是離境還是入境 */
+const TW_AIRPORTS = [
+  "taipei", "taoyuan", "tpe", "tsa", "songshan", "松山", "桃園", "台北", "臺北",
+  "kaohsiung", "khh", "高雄", "taichung", "rmq", "台中", "臺中",
+  "tainan", "tnn", "台南", "臺南", "hualien", "花蓮", "taiwan", "台灣", "臺灣"
+];
+function isTaiwanAirport(name) {
+  const s = String(name || "").toLowerCase();
+  return TW_AIRPORTS.some(a => s.includes(a));
+}
+
+/** 機場／城市寫法 → 通知書要的中文城市（對不到就原樣留著讓後面判斷） */
+const AIRPORT_CITY = {
+  "ha noi": "河內", hanoi: "河內", han: "河內", noi: "河內",
+  "ho chi minh": "胡志明", saigon: "胡志明", sgn: "胡志明",
+  "da nang": "峴港", danang: "峴港", dad: "峴港",
+  "hai phong": "海防", haiphong: "海防", hph: "海防", vinh: "榮市",
+  bangkok: "曼谷", bkk: "曼谷", dmk: "曼谷", "don mueang": "曼谷",
+  "chiang mai": "清邁", cnx: "清邁", "udon thani": "烏隆", uth: "烏隆",
+  "khon kaen": "孔敬", kkc: "孔敬", "ubon": "烏汶",
+  manila: "馬尼拉", mnl: "馬尼拉", cebu: "宿霧", ceb: "宿霧",
+  clark: "克拉克", crk: "克拉克", davao: "達沃",
+  jakarta: "雅加達", cgk: "雅加達", surabaya: "泗水", sub: "泗水",
+  medan: "棉蘭", kno: "棉蘭", semarang: "三寶壟", srg: "三寶壟",
+  yogyakarta: "日惹", jog: "日惹", denpasar: "峇里", dps: "峇里"
+};
+function airportToCity(name) {
+  const s = String(name || "").toLowerCase().replace(/[^a-z一-鿿 ]/g, "").trim();
+  if (!s) return "";
+  if (AIRPORT_CITY[s]) return AIRPORT_CITY[s];
+  for (const [k, v] of Object.entries(AIRPORT_CITY)) if (s.includes(k)) return v;
+  return lookupDestination(name)?.city || "";
+}
+
+/** 下載 LINE 圖片。跟音檔一樣邊下邊數，超過上限立刻斷線，不落地。 */
+async function downloadLineImage(messageId) {
+  const res = await axios.get(
+    `https://api-data.line.me/v2/bot/message/${encodeURIComponent(messageId)}/content`,
+    {
+      headers: { Authorization: `Bearer ${process.env.LINE_CHANNEL_ACCESS_TOKEN}` },
+      responseType: "stream",
+      timeout: TICKET_DOWNLOAD_TIMEOUT_MS,
+      maxContentLength: TICKET_MAX_BYTES,
+      maxBodyLength: TICKET_MAX_BYTES
+    }
+  );
+  return await new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    res.data.on("data", c => {
+      total += c.length;
+      if (total > TICKET_MAX_BYTES) { res.data.destroy(); reject(new Error(`圖片超過上限 ${TICKET_MAX_BYTES} bytes`)); return; }
+      chunks.push(c);
+    });
+    res.data.on("end", () => resolve(Buffer.concat(chunks)));
+    res.data.on("error", reject);
+  });
+}
+
+const TICKET_PROMPT = `你在看一張機票行程單（電子機票、訂位確認、登機證都算）的截圖。
+
+只輸出 JSON，不要任何說明文字、不要程式碼框：
+{"isTicket":true,"passenger":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
+
+不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","flights":[]}。
+
+passenger  旅客的護照英文姓名，照圖上原樣，例如 NGUYEN, VAN LUU 或 BUI, THI HONG。
+           只有這個欄位要英文，看不到就留空字串。
+flights    每一段航程一筆，照圖上由上到下的順序。
+  date     出發日期，換成 YYYY-MM-DD。圖上寫 Dec 31, 2026 就是 2026-12-31。
+  flightNo 班機代碼，例如 VJ1935、BR397、CI703。
+  depTime  起飛時間，24 小時制 HH:MM。
+  arrTime  抵達時間，24 小時制 HH:MM。
+  from     出發地，照圖上的寫法，例如 Taichung、Kaohsiung、Ha Noi。
+  to       目的地，同樣照圖上的寫法。
+
+注意：
+・只抓航班，不要抓票價、稅金、訂位代號、會員資訊。
+・同一張票有去程和回程就輸出兩筆，不要漏掉第二筆。
+・看不清楚或圖上沒有的欄位留空字串，絕對不要自己猜或補。`;
+
+/** 把圖送去辨識。這是整個功能唯一的 LLM 呼叫。 */
+async function extractTicketFromImage(buffer, mime = "image/jpeg") {
+  try {
+    const res = await axios.post(
+      "https://api.openai.com/v1/chat/completions",
+      {
+        model: TICKET_MODEL,
+        messages: [
+          { role: "system", content: TICKET_PROMPT },
+          {
+            role: "user",
+            content: [{
+              type: "image_url",
+              image_url: { url: `data:${mime};base64,${buffer.toString("base64")}` }
+            }]
+          }
+        ]
+      },
+      { headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` }, timeout: OPENAI_TIMEOUT_MS }
+    );
+    recordTokenUsage(res.data?.usage, TICKET_MODEL, "ticket");
+    return normalizeTicket(parseScheduleJson(res.data?.choices?.[0]?.message?.content));
+  } catch (e) {
+    console.error("機票辨識失敗:", e.response?.data?.error?.message || e.message);
+    return null;
+  }
+}
+
+/** 把模型回的東西整理成固定形狀，順便擋掉亂填的欄位 */
+function normalizeTicket(raw) {
+  if (!raw || raw.isTicket === false) return null;
+  const hhmm = v => {
+    const m = /^(\d{1,2})\s*[:：]?\s*(\d{2})$/.exec(String(v || "").trim());
+    if (!m) return "";
+    const h = Number(m[1]);
+    return h <= 23 && Number(m[2]) <= 59 ? `${String(h).padStart(2, "0")}:${m[2]}` : "";
+  };
+  const flights = (Array.isArray(raw.flights) ? raw.flights : [])
+    .map(f => ({
+      date: YMD_RE.test(String(f?.date || "").trim()) ? String(f.date).trim() : "",
+      flightNo: String(f?.flightNo || "").trim().toUpperCase().slice(0, 24),
+      depTime: hhmm(f?.depTime),
+      arrTime: hhmm(f?.arrTime),
+      from: String(f?.from || "").trim().slice(0, 40),
+      to: String(f?.to || "").trim().slice(0, 40)
+    }))
+    .filter(f => f.date && f.flightNo)
+    .sort((a, b) => a.date.localeCompare(b.date));
+  if (!flights.length) return null;
+  return { passenger: String(raw.passenger || "").trim().slice(0, 60), flights };
+}
+
+/**
+ * 從說明文字拆出公司和姓名。
+ * 「聚隆阮文劉離境班機」→ { company:"聚隆", person:"阮文劉" }
+ *
+ * 公司用客戶主檔比對（最長的優先，才不會「聚隆」被「聚」搶走），
+ * 剩下的中文取到關鍵字為止當姓名。
+ */
+function parseTicketCaption(text) {
+  const raw = String(text || "").normalize("NFKC").replace(/\s+/g, "");
+  if (!raw || raw.length > 40) return null;
+
+  let company = "", rest = raw;
+  const names = companyMasterDocs
+    .filter(x => x.enabled !== false)
+    .flatMap(x => [x.short, x.code].filter(Boolean))
+    .sort((a, b) => b.length - a.length);
+  for (const n of names) {
+    const i = raw.indexOf(n);
+    if (i >= 0) { company = n; rest = raw.slice(0, i) + raw.slice(i + n.length); break; }
+  }
+  if (!company) return null;
+
+  // 姓名取到關鍵字前面為止
+  const m = /^[一-鿿]{2,6}/.exec(
+    rest.replace(/^[-－—:：的]+/, "")
+  );
+  if (!m) return null;
+  const person = m[0].replace(/(離境|入境|出境|返鄉|重出|班機|機票|行程|資料|通知).*$/, "");
+  if (person.length < 2) return null;
+  return { company, person, keyword: /重出|返鄉|探親/.exec(rest)?.[0] || "" };
+}
+
+/* ── 待配對的機票 ──
+ * 圖先到、說明後到（或反過來）都要能湊成一筆，所以兩邊都暫存一下。
+ * 放 Firestore 是因為 Render 會睡，純記憶體一睡就全沒了。
+ */
+async function loadPendingTickets(gid) {
+  const doc = await db.collection("pendingTickets").doc(gid).get();
+  const now = Date.now();
+  const d = doc.exists ? doc.data() : {};
+  return {
+    tickets: (d.tickets || []).filter(t => now - t.at < TICKET_PAIR_WINDOW_MS),
+    captions: (d.captions || []).filter(c => now - c.at < TICKET_PAIR_WINDOW_MS),
+    count: d.countDay === taipeiYMD(new Date()) ? (d.count || 0) : 0
+  };
+}
+
+async function savePendingTickets(gid, st) {
+  await db.collection("pendingTickets").doc(gid).set({
+    tickets: st.tickets.slice(-10),
+    captions: st.captions.slice(-10),
+    count: st.count,
+    countDay: taipeiYMD(new Date()),
+    updatedAt: Date.now()
+  });
+}
+
+/**
+ * 一張票 + 公司姓名 → 行程記錄。
+ *
+ * 出境還入境不靠順序猜，看航段的起降地：從台灣飛出去是出境，
+ * 飛回台灣是入境。兩邊都看不出來才退回用日期先後。
+ */
+function ticketToScheduleItems(ticket, company, person, todayYMD, sourceText, messageId) {
+  const out = [];
+  ticket.flights.forEach((f, i) => {
+    const fromTW = isTaiwanAirport(f.from), toTW = isTaiwanAirport(f.to);
+    let category, destination;
+    if (fromTW && !toTW)      { category = "出境"; destination = airportToCity(f.to); }
+    else if (!fromTW && toTW) { category = "入境"; destination = airportToCity(f.from); }
+    else                      { category = i === 0 ? "出境" : "入境";
+                                destination = airportToCity(f.to) || airportToCity(f.from); }
+
+    const item = normalizeScheduleItem({
+      company, person, category,
+      startDate: f.date, endDate: f.date,
+      dateText: formatDisplayDate(f.date),
+      detail: `${f.flightNo} ${[f.depTime, f.arrTime].filter(Boolean).join("-")}`.trim(),
+      destination, flightNo: f.flightNo, depTime: f.depTime, arrTime: f.arrTime,
+      fare: "", pickup: ""
+    }, todayYMD, sourceText, messageId);
+    if (item) out.push(item);
+  });
+  return out;
+}
+
 /** 22600 → 22,600。通知書上的金額加千分位比較好讀，也比較不會看錯位數 */
 function formatFare(v) {
   const n = String(v || "").replace(/[^\d]/g, "");
@@ -6027,11 +6266,28 @@ function endOfTaipeiDay(ymd, plusDays = 0) {
  * 再輸出第二次，除非日期有更新」）；變了就換新的，舊連結同時失效。
  */
 async function handleNoticeCommand({ gid, replyToken, rest }) {
-  const { name, englishName, city } = parseNoticeArgs(rest);
-
-  if (!name || !englishName) {
+  const { name, englishName: typed, city } = parseNoticeArgs(rest);
+  if (!name) {
     return replyText(replyToken,
-      "格式：!通知書 中文姓名 護照英文名\n例：!通知書 黎青松 LE THANH TUNG");
+      "格式：!通知書 中文姓名 護照英文名\n例：!通知書 黎青松 LE THANH TUNG\n" +
+      "（如果之前貼過機票圖，英文名可以不用打）");
+  }
+
+  /*
+    英文名優先用指令打的；沒打就找機票圖存下來的。
+    機票上本來就印著護照英文名，讀得到就沒必要再叫人打一次。
+  */
+  let englishName = typed;
+  if (!englishName) {
+    const saved = await db.collection("workerNames")
+      .doc(`${safeFieldKey(gid)}__${safeFieldKey(name)}`).get()
+      .catch(() => null);
+    englishName = saved?.exists ? (saved.data().englishName || "") : "";
+  }
+  if (!englishName) {
+    return replyText(replyToken,
+      `找不到「${name}」的護照英文名，請補在後面：\n!通知書 ${name} NGUYEN VAN A\n` +
+      `（或在群組貼一次機票圖，之後就會自動帶入）`);
   }
 
   const st = await getScheduleState(gid);
@@ -6119,12 +6375,125 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
 }
 
 /**
+ * 把一張票和一段說明湊成行程記錄，寫進去並回報。
+ * 回傳已經寫進去的筆數；湊不成就回 0。
+ */
+async function commitTicket(gid, ticket, caption, messageId) {
+  const todayYMD = taipeiYMD(new Date());
+  const src = `${caption.company}${caption.person}　機票圖：${ticket.passenger || "（無英文名）"}`;
+  const items = ticketToScheduleItems(ticket, caption.company, caption.person, todayYMD, src, messageId);
+  if (!items.length) return null;
+
+  const st = await getScheduleState(gid);
+  for (const it of items) st.items.set(scheduleItemKey(it), it);
+  await persistSchedule(gid, st);
+
+  // 護照英文名記起來，之後打 !通知書 就不用再輸入
+  if (ticket.passenger) {
+    await db.collection("workerNames")
+      .doc(`${safeFieldKey(gid)}__${safeFieldKey(caption.person)}`)
+      .set({ gid, person: caption.person, englishName: ticket.passenger.toUpperCase(), updatedAt: Date.now() })
+      .catch(e => console.error("存英文名失敗:", e.message));
+  }
+  console.log(`🎫 機票配對成功：${gid} ${caption.company}-${caption.person} ${items.length} 筆`);
+  return { items, caption, ticket };
+}
+
+/** 有新的票或新的說明進來時，試著跟另一半配對 */
+async function tryPairTicket(gid, { ticket, caption, messageId }) {
+  const st = await loadPendingTickets(gid);
+  let done = null;
+
+  if (ticket) {
+    const idx = st.captions.findIndex(c => !c.used);
+    if (idx >= 0) {
+      done = await commitTicket(gid, ticket, st.captions[idx], messageId);
+      if (done) st.captions.splice(idx, 1);
+    }
+    if (!done) st.tickets.push({ ...ticket, at: Date.now() });
+  }
+
+  if (caption) {
+    const idx = st.tickets.findIndex(t => !t.used);
+    if (idx >= 0) {
+      done = await commitTicket(gid, st.tickets[idx], caption, messageId);
+      if (done) st.tickets.splice(idx, 1);
+    }
+    if (!done) st.captions.push({ ...caption, at: Date.now() });
+  }
+
+  await savePendingTickets(gid, st);
+  return done;
+}
+
+/** 群組貼了一張圖：下載、辨識、存起來等說明文字 */
+async function handleTicketImage({ gid, replyToken, messageId }) {
+  if (!TICKET_OCR_ENABLED || !isScheduleGroup(gid)) return null;
+
+  const st = await loadPendingTickets(gid);
+  if (st.count >= TICKET_DAILY_LIMIT) {
+    console.warn(`🎫 ${gid} 今天已辨識 ${st.count} 張，超過上限，略過`);
+    return null;
+  }
+
+  let ticket = null;
+  try {
+    const buf = await downloadLineImage(messageId);
+    ticket = await extractTicketFromImage(buf);
+  } catch (e) {
+    console.error("機票圖處理失敗:", gid, e.message);
+    return null;
+  }
+
+  // 用掉的額度要算，不管認不認得出來 —— 錢已經花了
+  st.count += 1;
+  await savePendingTickets(gid, st);
+  if (!ticket) return null;   // 不是機票就安靜略過，不要在群組裡吵
+
+  const done = await tryPairTicket(gid, { ticket, messageId });
+  if (!done) return null;     // 等說明文字，先不講話
+  return replyText(replyToken, describeTicketResult(done));
+}
+
+/** 配對成功後回一則，讓人當場看得到抓到什麼 */
+function describeTicketResult({ items, caption, ticket }) {
+  const lines = [`🎫 已記錄　${caption.company}-${caption.person}`];
+  if (ticket.passenger) lines.push(`護照名　${ticket.passenger.toUpperCase()}`);
+  for (const it of items) {
+    lines.push(`${it.category}　${it.dateText}　${it.flightNo}` +
+      `${[it.depTime, it.arrTime].filter(Boolean).join("-") ? "　" + [it.depTime, it.arrTime].filter(Boolean).join("-") : ""}` +
+      `${it.destination ? "　→ " + it.destination : ""}`);
+  }
+  lines.push("", `要產通知書：!通知書 ${caption.person}`);
+  return lines.join("\n");
+}
+
+/**
  * 行程群組的訊息入口。
  *
  * 順序是「先記錄、後彙整」—— 這樣使用者在週五下午貼的那則，
  * 本身就會出現在同一次送出的彙整裡，不必等下週。
  */
 async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
+  /*
+    「聚隆阮文劉離境班機」這種說明文字本身沒有日期，
+    一般的行程抽取會直接忽略它。但它可能是前一張機票圖的說明，
+    所以先試著配對；配到了就回一則，不再往下跑彙整
+    （reply token 只能用一次）。
+  */
+  if (TICKET_OCR_ENABLED && !DATE_PATTERNS.some(re => re.test(text))) {
+    try {
+      await loadCompanyMaster();
+      const caption = parseTicketCaption(text);
+      if (caption) {
+        const done = await tryPairTicket(gid, { caption, messageId });
+        if (done) return replyText(replyToken, describeTicketResult(done));
+      }
+    } catch (e) {
+      console.error("機票說明配對失敗:", gid, e.message);
+    }
+  }
+
   try {
     await recordScheduleFromMessage(gid, text, messageId);
   } catch (e) {
@@ -6321,6 +6690,19 @@ async function handleEvent(event) {
     gid && uid
   ) {
     return handleAudioMessage(event, gid, uid, replyToken);
+  }
+
+  /*
+    圖片：只有行程群組才處理，而且只拿來讀機票。
+    翻譯群組貼圖一律照舊忽略 —— 那邊圖量大，而且跟行程無關，
+    每張都送去辨識只是在燒錢。
+  */
+  if (
+    event.type === "message" &&
+    event.message?.type === "image" &&
+    gid && isScheduleGroup(gid)
+  ) {
+    return handleTicketImage({ gid, replyToken, messageId: event.message.id });
   }
 
   /*
