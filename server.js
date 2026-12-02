@@ -5635,11 +5635,11 @@ async function extractScheduleItems(text, todayYMD) {
  * 不是每則訊息都被機器人覆述一遍。
  */
 async function recordScheduleFromMessage(gid, text, messageId) {
-  if (!looksLikeScheduleMessage(text)) return 0;
+  if (!looksLikeScheduleMessage(text)) return { changed: 0, people: [] };
 
   const todayYMD = taipeiYMD();
   const raw = await extractScheduleItems(text, todayYMD);
-  if (!raw.length) return 0;
+  if (!raw.length) return { changed: 0, people: [] };
 
   const st = getScheduleState(gid);
   let changed = 0;
@@ -5656,6 +5656,8 @@ async function recordScheduleFromMessage(gid, text, messageId) {
     也不要安靜地少一筆 —— 少掉的那筆沒有人會發現。
   */
   const seenInThisMessage = new Set();
+  // 這則訊息記到哪些人，後面要拿來跟待配對的機票對上護照英文名
+  const recorded = new Set();
 
   for (const r of raw) {
     const item = normalizeScheduleItem(r, todayYMD, text, messageId);
@@ -5672,6 +5674,7 @@ async function recordScheduleFromMessage(gid, text, messageId) {
     if (merged) console.log(`🔀 同一班航班已合併 ${merged} 筆舊紀錄：`, key);
 
     st.items.set(key, item);
+    if (item.person) recorded.add(item.person);
     changed++;
   }
 
@@ -5680,7 +5683,7 @@ async function recordScheduleFromMessage(gid, text, messageId) {
       raw.map(r => `${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`).join("、"));
     await persistSchedule(gid);
   }
-  return changed;
+  return { changed, people: [...recorded] };
 }
 
 /*
@@ -6508,9 +6511,9 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     `${formatDisplayDate(f.date)}　${f.flightNo}` +
     `${[f.depTime, f.arrTime].filter(Boolean).join("-") ? "　" + [f.depTime, f.arrTime].filter(Boolean).join("-") : ""}` +
     `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}`);
+  // 只回讀到什麼就好。小姐本來就會接著打公司和姓名，不用每張票都提醒一次。
   return replyText(replyToken,
-    [`🎫 讀到機票${t.passenger ? `　${t.passenger}` : ""}`, ...legs, "",
-     "請接著打「公司+姓名」，例如：聚隆阮文劉離境班機"].join("\n"));
+    [`🎫 讀到機票${t.passenger ? `　${t.passenger}` : ""}`, ...legs].join("\n"));
 }
 
 /** 配對成功後回一則，讓人當場看得到抓到什麼 */
@@ -6553,7 +6556,29 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
   }
 
   try {
-    await recordScheduleFromMessage(gid, text, messageId);
+    const rec = await recordScheduleFromMessage(gid, text, messageId);
+
+    /*
+      帶日期的說明（「善德黃文中 桃園-河內 01/08 VJ941…」）走的是上面這條，
+      不會進機票配對。但旁邊可能正好有一張還沒認領的機票圖，
+      上面印著護照英文名 —— 那是訊息裡永遠不會有、卻是通知書必要的東西。
+
+      只在「這則訊息剛好記到一個人」且「只有一張待配對的票」時才綁，
+      兩邊都唯一才不會把別人的護照名安到這個人身上。
+    */
+    if (TICKET_OCR_ENABLED && rec.people.length === 1) {
+      const pend = await loadPendingTickets(gid);
+      if (pend.tickets.length === 1 && pend.tickets[0].passenger) {
+        const person = rec.people[0];
+        const passport = pend.tickets[0].passenger.toUpperCase();
+        await db.collection("workerNames")
+          .doc(`${safeFieldKey(gid)}__${safeFieldKey(person)}`)
+          .set({ gid, person, englishName: passport, updatedAt: Date.now() });
+        pend.tickets = [];
+        await savePendingTickets(gid, pend);
+        console.log(`🎫 護照名已對上：${gid} ${person} = ${passport}`);
+      }
+    }
   } catch (e) {
     console.error("行程記錄失敗:", gid, e.message);
   }
