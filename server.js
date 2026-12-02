@@ -6416,14 +6416,32 @@ function parseNoticeArgs(rest) {
   for (const t of tokens) {
     (/[一-鿿]/.test(t) ? cjk : latin).push(t);
   }
-  let city = "", name = "";
-  for (const t of cjk) {
-    if (!city && lookupDestination(t)) city = t;
-    else if (!name) name = t;
+
+  /*
+    也認公司，而且認得出黏在一起的寫法（「聚泰裴氏紅」）。
+    有公司就能當場把還沒對到人的機票接起來，不用先去打一遍說明文字。
+  */
+  const shorts = companyMasterDocs
+    .filter(x => x.enabled !== false)
+    .map(x => x.short).filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+
+  let company = "", city = "", name = "";
+  for (let tok of cjk) {
+    if (!company) {
+      const hit = shorts.find(s => tok.startsWith(s) || tok === s);
+      if (hit) {
+        company = hit;
+        tok = tok.slice(hit.length);
+        if (!tok) continue;
+      }
+    }
+    if (!city && lookupDestination(tok)) city = tok;
+    else if (!name) name = tok;
   }
   // 只有一個中文詞而它剛好是城市名時，那應該是姓名不是城市
   if (!name && city) { name = city; city = ""; }
-  return { name, englishName: latin.join(" ").toUpperCase(), city };
+  return { name, englishName: latin.join(" ").toUpperCase(), city, company };
 }
 
 /** 台北時間某天的 23:59:59，用來算連結到期 */
@@ -6439,7 +6457,8 @@ function endOfTaipeiDay(ymd, plusDays = 0) {
  * 再輸出第二次，除非日期有更新」）；變了就換新的，舊連結同時失效。
  */
 async function handleNoticeCommand({ gid, replyToken, rest }) {
-  const { name, englishName: typed, city } = parseNoticeArgs(rest);
+  await loadCompanyMaster();   // parseNoticeArgs 要靠客戶主檔才認得出公司
+  const { name, englishName: typed, city, company: typedCompany } = parseNoticeArgs(rest);
   if (!name) {
     return replyText(replyToken,
       "格式：!通知書 中文姓名 護照英文名\n例：!通知書 黎青松 LE THANH TUNG\n" +
@@ -6465,29 +6484,49 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
   */
   const flat = s => String(s).toUpperCase().replace(/[^A-Z ]/g, " ").replace(/\s+/g, " ").trim();
   const nameMismatch = typed && onTicket && flat(typed) !== flat(onTicket) ? onTicket : "";
-  if (!englishName) {
-    // 群組裡還有沒配對的機票時，要講的是「先打公司+姓名」，而不是叫人手打英文名
+  /*
+    還有一張沒對到人的機票時，就地接起來，不要叫人再去打一遍說明文字。
+
+    缺的只有「這張票是誰的」，而指令裡已經有中文姓名了；
+    公司如果也打了（「!通知書 聚泰裴氏紅」）就直接成立，
+    沒打才回問 —— 之前是不管三七二十一都叫人重打一次，很冤枉。
+  */
+  const st = await getScheduleState(gid);
+  const hasFlight = [...st.items.values()].some(
+    x => x.person === name && FLIGHT_CATEGORIES.has(x.category));
+
+  if (!hasFlight) {
     const pend = await loadPendingTickets(gid).catch(() => null);
-    if (pend?.tickets?.length) {
-      const t = pend.tickets[pend.tickets.length - 1];
-      return replyText(replyToken,
-        `有一張還沒對到人的機票${t.passenger ? `（${t.passenger}）` : ""}。\n` +
-        `請先打「公司+姓名」把它對起來，例如：\n　○○${name}離境班機\n` +
-        `對好之後再打 !通知書 ${name} 就可以了。`);
+    const waiting = pend?.tickets?.length ? pend.tickets[pend.tickets.length - 1] : null;
+    if (waiting) {
+      const company = typedCompany ||
+        [...st.items.values()].find(x => x.person === name && x.company)?.company || "";
+      if (!company) {
+        return replyText(replyToken,
+          `有一張還沒對到人的機票${waiting.passenger ? `（${waiting.passenger}）` : ""}。\n` +
+          `請補上公司，例如：\n　!通知書 ○○${name}\n` +
+          `（或照原本的方式，先打一則「○○${name}離境班機」）`);
+      }
+      const paired = await tryPairTicket(gid, { caption: { company, person: name }, messageId: null });
+      if (paired) {
+        if (!englishName && waiting.passenger) englishName = waiting.passenger.toUpperCase();
+        console.log(`🎫 !通知書 就地配對：${gid} ${company}-${name}`);
+      }
     }
+  }
+
+  if (!englishName) {
     return replyText(replyToken,
       `找不到「${name}」的護照英文名，請補在後面：\n!通知書 ${name} NGUYEN VAN A\n` +
       `（或在群組貼一次機票圖，之後就會自動帶入）`);
   }
 
-  const st = await getScheduleState(gid);
-  await loadCompanyMaster();
   const r = buildNoticeFields({ items: st.items, person: name, englishName, destHint: city });
 
   if (r.error === "noFlight") {
     return replyText(replyToken,
       `找不到「${name}」的班機記錄。\n` +
-      `請先在群組貼出班機訊息，或確認姓名寫法和當初貼的一樣。`);
+      `請先在群組貼出班機訊息或機票圖，或確認姓名寫法和當初貼的一樣。`);
   }
   if (r.error === "notConfirmed") {
     return replyText(replyToken,
