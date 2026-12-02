@@ -577,6 +577,32 @@ textarea.field{min-height:88px;resize:vertical;line-height:1.6}
   .btn-row .btn{flex:1 1 auto}
 }
 
+/*
+  .rtable —— 窄螢幕上把表格拆成一筆一張卡。
+
+  客戶主檔有六欄，在 390px 的手機上擠不下：公司全名會被壓成一欄四行，
+  而且撐不下的內容會把整個 .page 推寬，變成整頁可以左右拖。
+  這裡改成每一列獨立成塊，欄位名用 data-label 顯示在左邊。
+*/
+@media (max-width:640px){
+  .rtable thead{display:none}
+  .rtable,.rtable tbody,.rtable tr,.rtable td{display:block;width:auto}
+  .rtable tr{
+    border:1px solid var(--line-soft);border-radius:10px;
+    padding:10px 12px;margin-bottom:10px;background:var(--inset)
+  }
+  .rtable tbody tr:hover{background:var(--inset)}
+  .rtable td{border:none;padding:3px 0;display:flex;gap:10px;align-items:baseline}
+  .rtable td::before{
+    content:attr(data-label);color:var(--muted);
+    flex:0 0 68px;font-size:12px
+  }
+  /* 沒有欄位名的那格（操作按鈕、狀態標籤）只是不顯示標籤，格子本身要留著 */
+  .rtable td[data-label=""]::before{display:none}
+  .rtable td:empty{display:none}
+  .rtable td .btn-row{flex:1;justify-content:flex-end;margin-top:4px}
+}
+
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{
     animation-duration:.01ms !important;

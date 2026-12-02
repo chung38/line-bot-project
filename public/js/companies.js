@@ -26,24 +26,26 @@ function renderCompanies() {
   document.getElementById('coCount').textContent =
     `共 ${list.length} 筆` + (missing ? `（${missing} 筆缺全名）` : '');
 
+  // data-label 是給窄螢幕用的：CSS 會把表格拆成一筆一張卡，
+  // 欄位名從 thead 改由 td::before 顯示（六欄在手機上排不下）。
   document.getElementById('companyList').innerHTML = list.length ? `
-    <table class="table">
+    <table class="table rtable">
       <thead><tr>
         <th style="width:84px">代碼</th><th style="width:120px">簡稱</th><th>公司全名</th>
         <th style="width:92px">負責人</th><th style="width:124px">電話</th><th style="width:130px"></th>
       </tr></thead>
       <tbody>${list.map(x => `
         <tr>
-          <td>${escapeHtml(x.code || '—')}</td>
-          <td>${escapeHtml(x.short || '<span class="muted">—</span>')}</td>
-          <td>${x.fullName
+          <td data-label="代碼">${escapeHtml(x.code || '—')}</td>
+          <td data-label="簡稱">${x.short ? escapeHtml(x.short) : '<span class="muted">—</span>'}</td>
+          <td data-label="公司全名">${x.fullName
                 ? escapeHtml(x.fullName)
                 : '<span style="color:#ef4444">⚠ 未填，通知書會印不出來</span>'}</td>
-          <td>${escapeHtml(x.owner || '—')}</td>
-          <td>${escapeHtml(x.tel || '—')}</td>
-          <td><div class="btn-row">
-            <button class="btn btn-secondary btn-sm" onclick="editCo('${escapeHtml(x.id)}')">✏️</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteCo('${escapeHtml(x.id)}','${escapeHtml(x.short || x.fullName || x.id)}')">🗑</button>
+          <td data-label="負責人">${escapeHtml(x.owner || '—')}</td>
+          <td data-label="電話">${escapeHtml(x.tel || '—')}</td>
+          <td data-label=""><div class="btn-row">
+            <button class="btn btn-secondary btn-sm" onclick="editCo('${escapeHtml(x.id)}')">✏️ 編輯</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteCo('${escapeHtml(x.id)}','${escapeHtml(x.short || x.fullName || x.id)}')">🗑 刪除</button>
           </div></td>
         </tr>`).join('')}</tbody>
     </table>`
@@ -147,7 +149,9 @@ function mapHeader(cells) {
   // 同一個欄位被對到兩次以上就是誤判，只留第一個
   const used = new Set();
   const dedup = map.map(k => (k && !used.has(k) ? (used.add(k), k) : null));
-  return dedup.some(Boolean) ? dedup : null;
+  // 至少要兩欄對得到才算標題列。只對到一欄多半是資料列剛好長得像，
+  // 誤判的話那一列會被當表頭吃掉，整筆資料就不見了。
+  return used.size >= 2 ? dedup : null;
 }
 
 function parseImport(text) {
@@ -173,9 +177,21 @@ function parseImport(text) {
   }
 
   let map = mapHeader(splitCells(lines[0]));
-  const body = map ? lines.slice(1) : lines;
-  // 沒有標題列時，用最常見的那個順序猜
-  if (!map) map = [null, 'code', 'fullName', 'address', 'owner', 'tel', 'fax'];
+  const hasHeader = Boolean(map);
+  const body = hasHeader ? lines.slice(1) : lines;
+
+  if (!map) {
+    // 沒有標題列就照最常見的順序猜。第一欄是不是「序」要看一眼再決定，
+    // 寫死成有序號的話，少了那一欄會整排錯位。
+    const first = splitCells(body[0] || '');
+    const hasSeq = /^\d{1,4}$/.test(first[0] || '');
+    map = ['code', 'fullName', 'address', 'owner', 'tel', 'fax'];
+    if (hasSeq) map.unshift(null);
+  }
+
+  // 有標題列就相信它，只在代碼／簡稱欄試拆「CF 聚隆」；
+  // 沒標題列才連全名欄一起試，因為那時候本來就是在猜。
+  const splitFields = hasHeader ? ['code', 'short'] : ['code', 'short', 'fullName'];
 
   const out = [];
   for (const line of body) {
@@ -183,23 +199,33 @@ function parseImport(text) {
     const row = {};
     cells.forEach((v, i) => { const k = map[i]; if (k && v) row[k] = v; });
 
-    // 「CF 聚隆」這種代碼和簡稱同一格的拆開
-    for (const field of ['code', 'short', 'fullName']) {
+    // 「CF 聚隆」這種代碼和簡稱擠同一格的拆開
+    for (const field of splitFields) {
       const m = /^([A-Za-z0-9][\w-]{0,9})\s+(\S.*)$/.exec(row[field] || '');
-      if (m && !/有限公司|企業社|工廠/.test(m[1])) {
-        if (!row.code) row.code = m[1];
-        if (field !== 'code' || !row.short) row[field === 'code' ? 'short' : field] = m[2];
-        if (field === 'code') row.code = m[1];
-      }
+      if (!m) continue;
+      if (!row.code) row.code = m[1];
+      row[field === 'code' ? 'short' : field] = m[2];
+      if (field === 'code') row.code = m[1];
     }
-    // 只有一欄名稱時：有「有限公司」字樣的當全名，否則當簡稱
-    if (row.fullName && !row.short && !/有限公司|企業社|工廠|商行/.test(row.fullName)) {
+
+    /*
+      只有一欄名稱、而且沒有標題列時，才判斷那是簡稱還是全名。
+      標題寫了「雇主」就是全名，不可以再自作聰明搬去簡稱 ——
+      之前就是這條規則把「銘利鋁門窗工程行」「聯興電機機械廠」
+      「宗利食品廠」當成簡稱，害這三家的全名變空白。
+    */
+    if (!hasHeader && row.fullName && !row.short
+        && !LEGAL_SUFFIX.test(row.fullName) && row.fullName.length <= 5) {
       row.short = row.fullName; delete row.fullName;
     }
     if (row.short || row.fullName) out.push(row);
   }
   return out;
 }
+
+// 看起來像正式公司名的結尾。寧可判成全名也不要判成簡稱 ——
+// 判錯成簡稱的話，通知書第一行就是空的。
+const LEGAL_SUFFIX = /(公司|企業社|企業|實業|工程行|商行|工作室|社|廠|行|號|店)$/;
 
 function renderPreview() {
   parsedRows = parseImport(document.getElementById('importText').value);
@@ -221,22 +247,24 @@ function renderPreview() {
     const isNew = !existing.has(id);
     if (isNew) added++;
     return `<tr>
-      <td>${isNew ? '<span class="badge badge-green">新增</span>' : '<span class="badge badge-blue">更新</span>'}</td>
-      <td>${escapeHtml(r.code || '—')}</td>
-      <td>${escapeHtml(r.short || '—')}</td>
-      <td>${r.fullName ? escapeHtml(r.fullName) : '<span style="color:#ef4444">⚠ 缺全名</span>'}</td>
-      <td>${escapeHtml(r.owner || '—')}</td>
-      <td>${escapeHtml(r.tel || '—')}</td>
+      <td data-label="">${isNew ? '<span class="badge badge-green">新增</span>' : '<span class="badge badge-blue">更新</span>'}</td>
+      <td data-label="代碼">${escapeHtml(r.code || '—')}</td>
+      <td data-label="簡稱">${escapeHtml(r.short || '—')}</td>
+      <td data-label="公司全名">${r.fullName ? escapeHtml(r.fullName) : '<span style="color:#ef4444">⚠ 缺全名</span>'}</td>
+      <td data-label="負責人">${escapeHtml(r.owner || '—')}</td>
+      <td data-label="電話">${escapeHtml(r.tel || '—')}</td>
     </tr>`;
   }).join('');
 
   const noFull = parsedRows.filter(r => !r.fullName).length;
+  const noShort = parsedRows.filter(r => !r.short).length;
   document.getElementById('importPreview').innerHTML = `
     <p class="form-hint mb-16">
       解析出 <b>${parsedRows.length}</b> 筆：新增 ${added}、更新 ${parsedRows.length - added}
-      ${noFull ? `　<span style="color:#ef4444">其中 ${noFull} 筆沒有公司全名，這些在通知書上會是空白</span>` : ''}
+      ${noFull ? `<br><span style="color:#ef4444">⚠ ${noFull} 筆沒有公司全名，這些在通知書第一行會是空白</span>` : ''}
+      ${noShort ? `<br><span style="color:#f59e0b">⚠ ${noShort} 筆沒有簡稱。機器人是拿群組訊息裡的寫法去比對，沒有簡稱時只能靠全名去猜，像「揚恩中山廠」這種分廠就會對不到。</span>` : ''}
     </p>
-    <table class="table"><thead><tr>
+    <table class="table rtable"><thead><tr>
       <th style="width:68px"></th><th style="width:84px">代碼</th><th style="width:120px">簡稱</th>
       <th>公司全名</th><th style="width:92px">負責人</th><th style="width:124px">電話</th>
     </tr></thead><tbody>${rows}</tbody></table>`;
