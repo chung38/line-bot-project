@@ -4735,7 +4735,7 @@ function buildScheduleExtractPrompt(todayYMD) {
 
 # 輸出格式
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":""}]}
+{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":""}]}
 
 沒有任何可抽出的行程時輸出 {"items":[]}。
 
@@ -4755,13 +4755,18 @@ detail    事項描述，30 個字以內。
           航班一定要寫出「班機號 + 起降時間」，例如「CI791 0815-1035」。
           班機號和時間就在原訊息裡，不要省略 —— 這是實際要用到的資訊。
 
-以下四欄只有航班（出境／入境／班機）才要填，其他類型一律留空字串。
-這四欄是要印在正式通知書上的，訊息裡沒寫就留空，絕對不要自己猜或補。
+以下六欄只有航班（出境／入境／班機）才要填，其他類型一律留空字串。
+這六欄是要印在正式通知書上的，訊息裡沒寫就留空，絕對不要自己猜或補。
 destination 目的地城市，用中文，例如 曼谷、河內、胡志明、馬尼拉、泗水。
             訊息只寫國家（「回越南」）而沒寫城市時留空。
 flightNo    班機代碼，例如 CI831、BR397、CX489/CX629（接駁兩段就照原樣寫）。
-depTime     起飛時間，一律 HH:MM，例如 0815 要寫成 08:15。
+depTime     起飛時間，一律 HH:MM，例如 0915 要寫成 09:15。
 arrTime     抵達時間，一律 HH:MM。只有一個時間時填 depTime、arrTime 留空。
+fare        機票費（含接送）的金額，只要數字，例如「機票+接送:22600」→ 22600。
+            去回程是同一筆費用，兩筆航班都填一樣的值。
+pickup      接機／派車時間，格式 YYYY/MM/DD HH:MM-HH:MM。
+            例「接機:01/25 15:00-16:00」→ 2027/01/25 15:00-16:00（年份用上面的日期規則推）。
+            訊息沒寫就留空，不要自己從班機時間推算。
 
 # 日期規則
 ・民國年要換算：114年=2025、115年=2026、116年=2027。
@@ -4888,6 +4893,9 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     flightNo: isFlight ? String(item.flightNo || "").trim().toUpperCase().slice(0, 24) : "",
     depTime: isFlight ? hhmm(item.depTime) : "",
     arrTime: isFlight ? hhmm(item.arrTime) : "",
+    // 金額只留數字再自己加千分位，避免 LLM 回「NT$22,600 元」這種混著符號的字串
+    fare: isFlight ? (String(item.fare || "").replace(/[^\d]/g, "").slice(0, 9)) : "",
+    pickup: isFlight ? String(item.pickup || "").trim().slice(0, 32) : "",
     sourceText: String(sourceText || "").slice(0, 500),
     messageId: messageId || null,
     updatedAt: Date.now()
@@ -5848,6 +5856,12 @@ function loadNoticeTemplate(nat, kind) {
   return buf;
 }
 
+/** 22600 → 22,600。通知書上的金額加千分位比較好讀，也比較不會看錯位數 */
+function formatFare(v) {
+  const n = String(v || "").replace(/[^\d]/g, "");
+  return n ? Number(n).toLocaleString("en-US") : "";
+}
+
 /** YYYY-MM-DD → 通知書要的各種日期寫法 */
 function noticeDateParts(ymd) {
   const [y, m, d] = String(ymd).split("-");
@@ -5897,11 +5911,14 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
     班機抵達時間: out.arrTime || "",
     目的地: dest.city,
     目的地原文: dest.en,
-    // 排車和報價不會出現在群組訊息，一律留白讓人印出來手寫。
-    // 填全形空格而不是空字串，列印時才有一段空白可以寫；
-    // 空字串會變成「本公司將於左右派專車」，連個空格都沒有。
-    接機時間: NOTICE_BLANK,
-    機票費含接送: NOTICE_BLANK,
+    /*
+      這兩欄訊息裡有就用，沒有就留白讓人印出來手寫。
+
+      留白填的是全形空格不是空字串 —— 空字串會變成
+      「本公司將於左右派專車」，連個可以寫字的空隙都沒有。
+    */
+    接機時間: (out.pickup || back?.pickup || "").trim() || NOTICE_BLANK,
+    機票費含接送: formatFare(out.fare || back?.fare) || NOTICE_BLANK,
     行李限重: String(NOTICE_DEFAULT_BAGGAGE),
     開票期限: ""
   };
@@ -6082,7 +6099,13 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     );
   }
   if (f.開票期限) lines.push(`開票期限 ${f.開票期限}`);
-  lines.push("", "接機時間、機票費留白，請列印後手寫。");
+  if (f.接機時間.trim()) lines.push(`接機 ${f.接機時間.trim()}`);
+  if (f.機票費含接送.trim()) lines.push(`機票+接送 NT$${f.機票費含接送.trim()}`);
+
+  // 這兩欄沒抓到不擋，但要講清楚紙本上會是空的
+  const blank = ["接機時間", "機票費含接送"].filter(k => !f[k].trim());
+  lines.push("");
+  if (blank.length) lines.push(`${blank.join("、")}留白，請列印後手寫。`);
   if (r.missing.length) lines.push(`⚠ 抓不到：${r.missing.join("、")}`);
   lines.push(
     "",
