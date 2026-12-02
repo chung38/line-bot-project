@@ -4735,7 +4735,7 @@ function buildScheduleExtractPrompt(todayYMD) {
 
 # 輸出格式
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":"","baggage":"","tentative":false}]}
+{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":"","baggage":"","status":"confirmed"}]}
 
 沒有任何可抽出的行程時輸出 {"items":[]}。
 
@@ -4771,32 +4771,37 @@ baggage     托運行李限重的公斤數，只要數字。
             「拖運20KG+手提7KG」→ 20（要托運那個，不是手提的 7）。
             「行李20公斤」→ 20。廉航和一般航空不一樣，訊息沒寫就留空，不要自己填常見值。
 
-# 【最重要】確定的事，還是只是在問？
+# 【最重要】這件事到哪個階段了？
 仲介群組裡大量訊息是在跟工人商量，不是在宣布已經訂好的事。
-把「已經成立的」和「還在問的」混在一起，會害人印出一張沒有人訂的機票通知書。
+分不出來的話，通知書會印出一張根本沒有人訂的機票。
 
-tentative  這筆只是提議、假設、或還在等工人回覆 → true；已經確定 → false。
+status 只能是這三個其中之一：
 
-判成 true（這些不是行程，是選項）：
-・開頭或句中有「如果／假如／若／想搭／想改／要不要／可以選／建議／考慮」
-・在講價差而不是在講安排：「要補機票差額 2300 元」「補差額大約 2500 元台幣」
-・在徵詢意見：「看工人有沒有問題」「看工人有沒有意見」「問一下他要不要」
+"proposal"  只是提出一個選項，還沒成立。
+  ・有「如果／假如／若／想搭／想改／要不要／可以選／建議／考慮」
+  ・在講價差而不是在講安排：「要補機票差額 2300 元」「補差額大約 2500 元」
+  ・在徵詢意見：「看工人有沒有問題／有沒有意見」「問一下他要不要」
   例：「如果黃文中想搭一般航空的早班機出境，1/8 BR397 0915-1135 桃園-河內
-      要補機票差額2300元」
-      → 這是一個還沒成立的替代方案，tentative true。
+      要補機票差額2300元」→ proposal。
 
-判成 false（這些是已經成立的事）：
-・「訂了／已訂／改訂／確定／開好票／出票了／已安排」
-・單純陳述安排，沒有條件句：「聚隆黎青松 8/24 返鄉」
+"planned"   這天確實要辦這件事，但還沒訂好、還沒開票。
+  ・「預計訂班機／待訂／還沒訂／還沒開票／未開票／等開票／暫定」
+  例：「聚隆杜友堅 1/12 出境 預計訂班機」→ planned。
+      這是一件還沒做的事，要留著提醒，但不能拿來印通知書。
 
-同一則訊息可以同時有兩種，要分開判，不要整則一起算：
+"confirmed" 已經成立。
+  ・「訂了／已訂／改訂／確定／開好票／出票了／已安排」
+  ・單純陳述安排又沒有條件句：「聚隆黎青松 8/24 返鄉」
+
+同一則訊息可以同時有不同階段，要逐筆判，不要整則一起算：
   「黃文中改訂1/6廉航桃園午班機出境
     看工人有沒有意見，如果要搭一般航空早班機要補差額大約2500元台幣」
-  → 只輸出一筆：出境 1/6（tentative false）。
-    後面那個「一般航空早班機」是假設，連那一筆都不要輸出。
+  → 只輸出一筆：出境 1/6，status confirmed。
+    後面那個「一般航空早班機」是 proposal，連輸出都不要。
 
-拿不準的時候填 true。少記一筆，人看到群組訊息還會自己補；
-記錯一筆，通知書就直接印出去了。
+分不出 planned 還是 confirmed 時填 planned；
+分不出 proposal 還是 planned 時填 proposal。
+寧可標得保守一點 —— 少記的人看群組還會自己補，記錯的直接印出去就收不回來。
 
 # 日期規則
 ・民國年要換算：114年=2025、115年=2026、116年=2027。
@@ -4940,6 +4945,8 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     pickup: isFlight ? String(item.pickup || "").trim().slice(0, 32) : "",
     // 行李限重：廉航 20、一般航空多半 23，差一公斤就罰錢，不能用猜的
     baggage: isFlight ? (String(item.baggage || "").replace(/[^\d]/g, "").slice(0, 3)) : "",
+    // 之前存的資料沒有這欄，當成已確定，不要回頭把舊紀錄全部標成未定
+    status: item.status === "planned" ? "planned" : "confirmed",
     sourceText: String(sourceText || "").slice(0, 500),
     messageId: messageId || null,
     updatedAt: Date.now()
@@ -5218,7 +5225,9 @@ function mergeSameSubjectSameDay(group) {
     const details = [];
 
     for (const it of list) {
-      const cat = it.category && it.category !== "其他" ? it.category : "";
+      // 還沒訂好的要看得出來，不然「出境」兩個字會讓人以為票已經開了
+      const mark = it.status === "planned" ? "（未定）" : "";
+      const cat = it.category && it.category !== "其他" ? `${it.category}${mark}` : "";
       if (cat && !categories.includes(cat)) categories.push(cat);
 
       const detail = it.detail && !it.detail.includes(it.category) ? it.detail : "";
@@ -5739,7 +5748,7 @@ async function recordScheduleFromMessage(gid, text, messageId) {
       它會以「同一人同方向」的身分蓋掉真正訂好的那班，
       然後通知書就印出一張沒有人訂的機票。
     */
-    if (r?.tentative === true) {
+    if (r?.status === "proposal" || r?.tentative === true) {
       skipped.push(`${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`);
       continue;
     }
@@ -5789,7 +5798,7 @@ async function recordScheduleFromMessage(gid, text, messageId) {
   }
   if (changed) {
     console.log(`🗓️ 記錄行程 ${changed} 筆：`, gid,
-      raw.filter(r => r?.tentative !== true)
+      raw.filter(r => r?.status !== "proposal" && r?.tentative !== true)
          .map(r => `${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`).join("、"));
     await persistSchedule(gid);
   }
@@ -6280,6 +6289,10 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
   const back = mine.find(x => x.category === "入境");
   if (!out) return { error: "noFlight" };
 
+  // 還沒開票的不能印通知書 —— 那張紙是要發給工廠和工人的
+  const unsure = [out, back].filter(x => x && x.status === "planned");
+  if (unsure.length) return { error: "notConfirmed", unsure, out, back };
+
   const kind = back ? "round" : "single";
 
   // 目的地：指令指定的優先，其次出境那筆記到的，再其次回程那筆
@@ -6467,6 +6480,11 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     return replyText(replyToken,
       `找不到「${name}」的班機記錄。\n` +
       `請先在群組貼出班機訊息，或確認姓名寫法和當初貼的一樣。`);
+  }
+  if (r.error === "notConfirmed") {
+    return replyText(replyToken,
+      `「${name}」的班機還沒確定（${r.unsure.map(x => `${x.category} ${x.dateText}`).join("、")}）。\n` +
+      `開好票之後在群組講一聲，例如「${name} 已開票」，再產通知書。`);
   }
   if (r.error === "noDestination") {
     return replyText(replyToken,
