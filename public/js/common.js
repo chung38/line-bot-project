@@ -70,6 +70,38 @@ window.AdminCommon = (() => {
     });
   }
 
+  /*
+   * 側邊欄選單是每個 html 檔各寫一份的，要加一個新頁面等於六個檔案都得改。
+   * 改成在這裡動態插入，以後要再加頁面只動這一支就好。
+   * 已經寫在 html 裡的連結不會重複插入（用 href 判斷）。
+   */
+  const EXTRA_NAV = [
+    { href: '/companies.html', icon: '🏢', label: '客戶主檔', after: '/industries.html' }
+  ];
+
+  function initNav() {
+    const nav = document.querySelector('.sidebar .nav');
+    if (!nav) return;
+    const here = location.pathname.replace(/\/$/, '') || '/index.html';
+
+    EXTRA_NAV.forEach(({ href, icon, label, after }) => {
+      if (!nav.querySelector(`a.nav-link[href="${href}"]`)) {
+        const a = document.createElement('a');
+        a.className = 'nav-link';
+        a.href = href;
+        a.innerHTML = `<span class="ni">${icon}</span>${label}`;
+        const anchor = after && nav.querySelector(`a.nav-link[href="${after}"]`);
+        anchor ? anchor.insertAdjacentElement('afterend', a) : nav.appendChild(a);
+      }
+    });
+
+    // 目前所在頁面標成 active（html 裡寫死的 active 可能跟著複製貼上跑掉）
+    nav.querySelectorAll('a.nav-link').forEach(a => {
+      const target = a.getAttribute('href').replace(/\/$/, '');
+      a.classList.toggle('active', target === here || (here === '/' && target === '/index.html'));
+    });
+  }
+
   function initMobileMenu() {
     const toggle = document.getElementById('menuToggle');
     const sidebar = document.querySelector('.sidebar');
@@ -88,7 +120,8 @@ window.AdminCommon = (() => {
     const btn = document.getElementById('saveAuthBtn');
     if (btn) btn.addEventListener('click', saveAuth);
     initTabs('#subTabs');
-    initMobileMenu();
+    initNav();
+    initMobileMenu();   // 要在 initNav 之後，新插入的連結才會綁到關閉選單
   });
 
   return { api, toast, formatTime, escapeHtml, statusBadge };

@@ -12,6 +12,8 @@ import rateLimit from "express-rate-limit";
 import { Client, middleware } from "@line/bot-sdk";
 import { francAll } from "franc";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import JSZip from "jszip";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -84,6 +86,12 @@ const groupSummaryCache = new LRUCache({
 // 行業別主檔：後台會頻繁呼叫 loadIndustryMaster()，加上節流避免整個 collection 重讀
 let industryMasterLoadedAt = 0;
 const INDUSTRY_MASTER_TTL = 60 * 1000;
+
+// 客戶公司主檔（簡稱 ↔ 全名）。通知書的「此致 ○○○」要印全名，
+// 但群組訊息裡大家只打簡稱（聚隆、欽大），所以要靠這張表換。
+// 名單會異動，放後台讓人自己改，不要寫死在程式裡。
+let companyMasterLoadedAt = 0;
+const COMPANY_MASTER_TTL = 60 * 1000;
 
 // 逾時參數集中管理。單次 OpenAI 呼叫 × 2（主模型 + fallback）必須小於總逾時，
 // 否則 fallback 還沒回來整批就已經被判逾時。
@@ -458,6 +466,7 @@ const groupIndustry = new Map();
 // ✅ Step 1: 退群封鎖集合
 const deletedGroups = new Set();
 let industryMasterDocs = [];
+let companyMasterDocs = [];
 const SUBSCRIPTION_STATUS = {
   TRIAL: "TRIAL",
   ACTIVE: "ACTIVE",
@@ -1776,6 +1785,78 @@ async function loadIndustryMaster({ force = false } = {}) {
   });
 }
 
+/* ───────────────────────── 客戶公司主檔 ───────────────────────── */
+
+/** Firestore 文件 ID 只能用安全字元，代碼可能長得像 E09-1 */
+function companyDocId(code) {
+  return String(code || "").trim().replace(/[^\w-]/g, "_").slice(0, 60);
+}
+
+async function loadCompanyMaster({ force = false } = {}) {
+  if (!force && Date.now() - companyMasterLoadedAt < COMPANY_MASTER_TTL) return;
+  const snapshot = await db.collection("companies").get();
+  companyMasterLoadedAt = Date.now();
+  companyMasterDocs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+}
+
+/** 正規化：全形轉半形、去空白、英文大寫，讓「ＣＦ」「cf 」「CF」都對得起來 */
+function normalizeCompanyKey(s) {
+  return String(s || "").normalize("NFKC").replace(/\s+/g, "").toUpperCase();
+}
+
+/**
+ * 從訊息裡抓到的公司字串（通常是簡稱）找出該筆客戶資料。
+ *
+ * 比對順序：簡稱 → 代碼 → 全名 → 包含。前三種是精準比對，
+ * 只有都落空才做包含比對；包含比對命中多筆時不猜，回 ambiguous
+ * 讓呼叫端去問人 —— 通知書上印錯公司比印不出來嚴重得多。
+ * 例：「揚恩」會同時命中中山廠、大雅廠、901廠，這種就得問。
+ */
+function resolveCompany(input) {
+  const key = normalizeCompanyKey(input);
+  if (!key) return { item: null, ambiguous: [] };
+
+  const enabled = companyMasterDocs.filter(x => x.enabled !== false);
+  for (const field of ["short", "code", "fullName"]) {
+    const hits = enabled.filter(x => normalizeCompanyKey(x[field]) === key);
+    if (hits.length === 1) return { item: hits[0], ambiguous: [] };
+    if (hits.length > 1) return { item: null, ambiguous: hits };
+  }
+
+  const loose = enabled.filter(x =>
+    [x.short, x.code, x.fullName].some(v => {
+      const n = normalizeCompanyKey(v);
+      return n && (n.includes(key) || key.includes(n));
+    })
+  );
+  if (loose.length === 1) return { item: loose[0], ambiguous: [] };
+  return { item: null, ambiguous: loose };
+}
+
+/** 把後台表單／匯入進來的一筆資料整理成固定欄位，順便擋掉空白列 */
+function normalizeCompanyInput(raw) {
+  const pick = (...keys) => {
+    for (const k of keys) {
+      const v = raw?.[k];
+      if (v !== undefined && v !== null && String(v).trim()) {
+        return String(v).normalize("NFKC").replace(/ /g, " ").trim().slice(0, 120);
+      }
+    }
+    return "";
+  };
+  const item = {
+    code:     pick("code", "代碼", "編號"),
+    short:    pick("short", "簡稱", "雇主簡稱", "雇主"),
+    fullName: pick("fullName", "全名", "公司全名", "公司名稱"),
+    address:  pick("address", "工作地址", "地址"),
+    owner:    pick("owner", "負責人"),
+    tel:      pick("tel", "聯絡電話", "電話"),
+    fax:      pick("fax", "傳真電話", "傳真")
+  };
+  if (!item.code && !item.short && !item.fullName) return null;
+  return item;
+}
+
 // ✅ Step 2: 載入已封鎖的群組 ID
 async function loadDeletedGroups() {
   const snapshot = await db.collection("deletedGroups").get();
@@ -1889,6 +1970,14 @@ async function deleteGroupSettings(gid, { blocklist = true, reason = "" } = {}) 
   groupSchedules.delete(gid);
   db.collection("groupSchedules").doc(gid).delete()
     .catch(e => console.error("清除行程記錄失敗:", gid, e.message));
+
+  /*
+    通知書連結一起作廢。理由比行程記錄更硬：那些連結是公開網址，
+    內容有移工姓名、護照英文名、班機和雇主全名。機器人都已經不在群組了，
+    連結還能點開等於把別人家的個資繼續掛在網路上。
+  */
+  purgeGroupNotices(gid)
+    .catch(e => console.error("清除通知書連結失敗:", gid, e.message));
 
   if (blocklist) {
     deletedGroups.add(gid);
@@ -3916,6 +4005,149 @@ adminRouter.delete("/industries/:id", async (req, res) => {
   }
 });
 
+/* ───────────────────────── 客戶公司主檔 ───────────────────────── */
+
+adminRouter.get("/companies", async (req, res) => {
+  try {
+    await loadCompanyMaster({ force: req.query.fresh === "1" });
+    const items = [...companyMasterDocs].sort((a, b) =>
+      String(a.code || "").localeCompare(String(b.code || ""), "en")
+    );
+    res.json({ success: true, items });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+adminRouter.post("/companies", async (req, res) => {
+  try {
+    const item = normalizeCompanyInput(req.body);
+    if (!item) return res.status(400).json({ success: false, error: "代碼、簡稱、全名至少要填一個" });
+    if (!item.short && !item.fullName) {
+      return res.status(400).json({ success: false, error: "簡稱和全名至少要填一個" });
+    }
+
+    await loadCompanyMaster({ force: true });
+    const id = companyDocId(item.code) || db.collection("companies").doc().id;
+    if (companyMasterDocs.some(x => x.id === id)) {
+      return res.status(400).json({ success: false, error: `代碼 ${item.code} 已存在，請直接編輯那一筆` });
+    }
+
+    await db.collection("companies").doc(id).set({
+      ...item,
+      enabled: true,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    await loadCompanyMaster({ force: true });
+    await addAdminLog("CREATE_COMPANY", `新增客戶 ${item.short || item.fullName}`, req.auth.user, { id, ...item });
+    res.json({ success: true, item: { id, ...item, enabled: true } });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+adminRouter.put("/companies/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const item = normalizeCompanyInput(req.body);
+    if (!item) return res.status(400).json({ success: false, error: "代碼、簡稱、全名至少要填一個" });
+
+    const ref = db.collection("companies").doc(id);
+    if (!(await ref.get()).exists) {
+      return res.status(404).json({ success: false, error: "找不到這筆客戶" });
+    }
+
+    await ref.set(
+      { ...item, enabled: req.body.enabled !== false, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+      { merge: true }
+    );
+
+    await loadCompanyMaster({ force: true });
+    await addAdminLog("UPDATE_COMPANY", `更新客戶 ${item.short || item.fullName}`, req.auth.user, { id, ...item });
+    res.json({ success: true, id, ...item });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+adminRouter.delete("/companies/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const doc = await db.collection("companies").doc(id).get();
+    const label = doc.exists ? (doc.data().short || doc.data().fullName) : id;
+    await db.collection("companies").doc(id).delete();
+    await loadCompanyMaster({ force: true });
+    await addAdminLog("DELETE_COMPANY", `刪除客戶 ${label}`, req.auth.user, { id, label });
+    res.json({ success: true, id });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/**
+ * 批次匯入。mode=replace 會先清掉現有的，merge 則是有就更新、沒有就新增。
+ * 用 batch 寫入，500 筆一批（Firestore 單批上限）。
+ */
+adminRouter.post("/companies/import", async (req, res) => {
+  try {
+    const rows = Array.isArray(req.body.items) ? req.body.items : [];
+    const mode = req.body.mode === "replace" ? "replace" : "merge";
+    if (!rows.length) return res.status(400).json({ success: false, error: "沒有可匯入的資料" });
+
+    const items = [];
+    const seen = new Set();
+    let skipped = 0;
+    for (const raw of rows) {
+      const item = normalizeCompanyInput(raw);
+      if (!item || (!item.short && !item.fullName)) { skipped++; continue; }
+      const id = companyDocId(item.code) || companyDocId(item.short) || db.collection("companies").doc().id;
+      if (seen.has(id)) { skipped++; continue; }   // 同一次匯入裡重複的代碼只取第一筆
+      seen.add(id);
+      items.push({ id, item });
+    }
+    if (!items.length) return res.status(400).json({ success: false, error: "每一列都缺簡稱和全名，沒有東西可匯入" });
+
+    await loadCompanyMaster({ force: true });
+    const existing = new Set(companyMasterDocs.map(x => x.id));
+
+    if (mode === "replace") {
+      const stale = companyMasterDocs.filter(x => !seen.has(x.id));
+      for (let i = 0; i < stale.length; i += 500) {
+        const batch = db.batch();
+        stale.slice(i, i + 500).forEach(x => batch.delete(db.collection("companies").doc(x.id)));
+        await batch.commit();
+      }
+    }
+
+    for (let i = 0; i < items.length; i += 500) {
+      const batch = db.batch();
+      items.slice(i, i + 500).forEach(({ id, item }) => {
+        const payload = {
+          ...item,
+          enabled: true,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        };
+        if (!existing.has(id)) payload.createdAt = admin.firestore.FieldValue.serverTimestamp();
+        batch.set(db.collection("companies").doc(id), payload, { merge: true });
+      });
+      await batch.commit();
+    }
+
+    const added = items.filter(x => !existing.has(x.id)).length;
+    const updated = items.length - added;
+    await loadCompanyMaster({ force: true });
+    await addAdminLog("IMPORT_COMPANIES",
+      `匯入客戶主檔（${mode}）新增 ${added} 更新 ${updated} 略過 ${skipped}`,
+      req.auth.user, { mode, added, updated, skipped });
+
+    res.json({ success: true, added, updated, skipped, total: companyMasterDocs.length });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 adminRouter.get("/logs", async (req, res) => {
   try {
     const q = String(req.query.q || "").trim().toLowerCase();
@@ -4212,6 +4444,57 @@ adminRouter.put("/subscriptions/:userId/manual", async (req, res) => {
 
 app.use("/admin", adminRouter);
 app.get("/ping", (req, res) => res.sendStatus(200));
+
+/*
+  通知書下載。刻意放在 /admin 之外 —— 工廠的人要點得開，不可能給他們後台密碼。
+  網址用 9 bytes 亂數（約 10^21 種），猜不到；而且綁了到期時間，
+  過了班機日期就自動失效，不會變成一個長期掛在網路上的個資頁面。
+
+  檔案不存，是每次點擊才用當下的欄位值重新組出來的，
+  所以日期有更新，舊連結點開也會是新內容。
+*/
+app.get("/n/:token", async (req, res) => {
+  try {
+    const token = String(req.params.token || "").slice(0, 64);
+    const doc = await db.collection("noticeLinks").doc(token).get();
+    if (!doc.exists) {
+      return res.status(404).type("html").send(noticePage("找不到這份通知書", "連結可能已經重新產生過，請在群組重打一次 !通知書。"));
+    }
+    const d = doc.data();
+    if (d.expiresAt && Date.now() > d.expiresAt) {
+      return res.status(410).type("html").send(noticePage("連結已過期", "通知書的連結在班機日期過後就會失效。需要的話請在群組重打一次 !通知書。"));
+    }
+
+    const buf = await renderNotice(d.nat, d.kind, d.fields);
+    if (!buf) {
+      return res.status(500).type("html").send(noticePage("範本不存在", `伺服器上找不到 ${d.nat}-${d.kind}.docx，請確認 templates/notice/ 這個資料夾有上傳。`));
+    }
+
+    const label = `${d.fields.姓名 || "通知書"}-${NATION_LABEL[d.nat] || ""}${d.kind === "round" ? "來回" : "單程"}.docx`;
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    res.setHeader("Content-Disposition",
+      `attachment; filename="notice.docx"; filename*=UTF-8''${encodeURIComponent(label)}`);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.send(buf);
+  } catch (e) {
+    console.error("通知書下載失敗:", e.message);
+    res.status(500).type("html").send(noticePage("產生失敗", "請通知管理者查看伺服器紀錄。"));
+  }
+});
+
+/** 下載頁的錯誤畫面。工廠的人會在手機上點，不要給他們看到 JSON */
+function noticePage(title, desc) {
+  const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>${esc(title)}</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+background:#f1f5f9;font-family:system-ui,"Noto Sans TC",sans-serif;color:#0f172a;padding:24px}
+.box{background:#fff;border-radius:14px;padding:32px 28px;max-width:420px;box-shadow:0 1px 3px #0001}
+h1{font-size:1.15rem;margin:0 0 10px}p{margin:0;color:#64748b;line-height:1.7;font-size:.94rem}</style>
+</head><body><div class="box"><h1>${esc(title)}</h1><p>${esc(desc)}</p></div></body></html>`;
+}
 app.post(
   "/webhook",
   webhookLimiter,
@@ -4452,7 +4735,7 @@ function buildScheduleExtractPrompt(todayYMD) {
 
 # 輸出格式
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":""}]}
+{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":""}]}
 
 沒有任何可抽出的行程時輸出 {"items":[]}。
 
@@ -4471,6 +4754,14 @@ dateText  給人看的原始日期寫法，保留訊息中的表達方式。
 detail    事項描述，30 個字以內。
           航班一定要寫出「班機號 + 起降時間」，例如「CI791 0815-1035」。
           班機號和時間就在原訊息裡，不要省略 —— 這是實際要用到的資訊。
+
+以下四欄只有航班（出境／入境／班機）才要填，其他類型一律留空字串。
+這四欄是要印在正式通知書上的，訊息裡沒寫就留空，絕對不要自己猜或補。
+destination 目的地城市，用中文，例如 曼谷、河內、胡志明、馬尼拉、泗水。
+            訊息只寫國家（「回越南」）而沒寫城市時留空。
+flightNo    班機代碼，例如 CI831、BR397、CX489/CX629（接駁兩段就照原樣寫）。
+depTime     起飛時間，一律 HH:MM，例如 0815 要寫成 08:15。
+arrTime     抵達時間，一律 HH:MM。只有一個時間時填 depTime、arrTime 留空。
 
 # 日期規則
 ・民國年要換算：114年=2025、115年=2026、116年=2027。
@@ -4574,6 +4865,17 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     ? item.category
     : "其他";
 
+  // 航班專用欄位。通知書要靠這幾欄，但只有航班類別才有意義，
+  // 其他類別一律存空字串（Firestore 不收 undefined）。
+  const isFlight = FLIGHT_CATEGORIES.has(category);
+  const hhmm = v => {
+    const m = /^(\d{1,2})\s*[:：]?\s*(\d{2})$/.exec(String(v || "").trim());
+    if (!m) return "";
+    const h = Number(m[1]), mi = Number(m[2]);
+    if (h > 23 || mi > 59) return "";
+    return `${String(h).padStart(2, "0")}:${m[2]}`;
+  };
+
   return {
     company,
     person,
@@ -4582,6 +4884,10 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     endDate,
     dateText: String(item.dateText || "").trim().slice(0, 40) || formatDisplayDate(startDate),
     detail: String(item.detail || "").trim().slice(0, 80),
+    destination: isFlight ? String(item.destination || "").trim().slice(0, 20) : "",
+    flightNo: isFlight ? String(item.flightNo || "").trim().toUpperCase().slice(0, 24) : "",
+    depTime: isFlight ? hhmm(item.depTime) : "",
+    arrTime: isFlight ? hhmm(item.arrTime) : "",
     sourceText: String(sourceText || "").slice(0, 500),
     messageId: messageId || null,
     updatedAt: Date.now()
@@ -4744,6 +5050,16 @@ function sortByStart(a, b) {
   所以排版前先量寬度，自己決定在哪裡斷。
 */
 const DIGEST_LINE_WIDTH = Number(process.env.DIGEST_LINE_WIDTH ?? 18);
+
+// 通知書
+const NOTICE_ENABLED = process.env.NOTICE_ENABLED !== "false";
+const NOTICE_DEFAULT_BAGGAGE = Number(process.env.NOTICE_DEFAULT_BAGGAGE ?? 23);
+// 連結有效期綁航班而不是綁天數：通知書的用途到搭機為止，過了自然失效。
+const NOTICE_LINK_GRACE_DAYS = Number(process.env.NOTICE_LINK_GRACE_DAYS ?? 3);
+// Render 的對外網址，例如 https://xxx.onrender.com（結尾不要斜線）
+const NOTICE_BASE_URL = String(process.env.NOTICE_BASE_URL || "").replace(/\/+$/, "");
+// 留白欄位填全形空格，列印出來才有地方手寫
+const NOTICE_BLANK = "　".repeat(8);
 
 /*
   欄位之間用半形空格，不用全形。
@@ -5468,6 +5784,317 @@ async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
   return null;
 }
 
+/* ═══════════════════════ 返鄉／出境通知書 ═══════════════════════
+ *
+ * !通知書 黎青松 LE THANH TUNG
+ *
+ * 中文名和英文名由人打（護照英文名不可能從群組訊息裡抽出來），
+ * 其餘欄位都從已記錄的行程撈。只回一個有效期連結，不發檔案也不發圖片：
+ *   ・LINE 本來就不能傳檔案
+ *   ・轉圖片要在伺服器裝 LibreOffice，而且泰文範本用的是 THAI6/THAI7
+ *     這種舊式非 Unicode 字型，伺服器沒裝就會印出亂碼發進群組
+ * 連結是 reply 送出的，不佔推播額度。
+ */
+
+/** 目的地城市 → 國籍（挑範本用）＋ 當地語言段落要印的英文地名 */
+const DESTINATION_MAP = {
+  // 泰國
+  曼谷: ["th", "BANGKOK"], 清邁: ["th", "CHIANG MAI"], 清萊: ["th", "CHIANG RAI"],
+  烏隆: ["th", "UDON THANI"], 烏隆他尼: ["th", "UDON THANI"],
+  孔敬: ["th", "KHON KAEN"], 烏汶: ["th", "UBON RATCHATHANI"],
+  普吉: ["th", "PHUKET"], 合艾: ["th", "HAT YAI"],
+  // 越南
+  河內: ["vi", "HANOI"], 胡志明: ["vi", "HO CHI MINH"], 胡志明市: ["vi", "HO CHI MINH"],
+  西貢: ["vi", "HO CHI MINH"], 峴港: ["vi", "DA NANG"], 岘港: ["vi", "DA NANG"],
+  海防: ["vi", "HAI PHONG"], 榮市: ["vi", "VINH"], 芽莊: ["vi", "NHA TRANG"],
+  // 菲律賓
+  馬尼拉: ["ph", "MANILA"], 宿霧: ["ph", "CEBU"], 克拉克: ["ph", "CLARK"],
+  達沃: ["ph", "DAVAO"], 卡加延: ["ph", "CAGAYAN DE ORO"],
+  // 印尼
+  雅加達: ["id", "JAKARTA"], 泗水: ["id", "SURABAYA"], 棉蘭: ["id", "MEDAN"],
+  三寶壟: ["id", "SEMARANG"], 日惹: ["id", "YOGYAKARTA"], 峇里: ["id", "DENPASAR"],
+  登巴薩: ["id", "DENPASAR"], 萬隆: ["id", "BANDUNG"]
+};
+const NATION_LABEL = { th: "泰國", vi: "越南", ph: "菲律賓", id: "印尼" };
+
+/** 把使用者或 LLM 給的城市字串對到國籍，容忍「回曼谷」「曼谷市」這種寫法 */
+function lookupDestination(text) {
+  const raw = String(text || "").normalize("NFKC").replace(/\s+/g, "");
+  if (!raw) return null;
+  if (DESTINATION_MAP[raw]) {
+    const [nat, en] = DESTINATION_MAP[raw];
+    return { city: raw, nat, en };
+  }
+  // 長的優先，避免「胡志明市」先被「胡志明」以外的短詞搶走
+  const keys = Object.keys(DESTINATION_MAP).sort((a, b) => b.length - a.length);
+  for (const k of keys) {
+    if (raw.includes(k)) {
+      const [nat, en] = DESTINATION_MAP[k];
+      return { city: k, nat, en };
+    }
+  }
+  return null;
+}
+
+/** 範本快取：檔案不會變，讀一次就好 */
+const noticeTemplateCache = new Map();
+function loadNoticeTemplate(nat, kind) {
+  const key = `${nat}-${kind}`;
+  if (noticeTemplateCache.has(key)) return noticeTemplateCache.get(key);
+  const file = path.join(__dirname, "templates", "notice", `${key}.docx`);
+  if (!fs.existsSync(file)) return null;
+  const buf = fs.readFileSync(file);
+  noticeTemplateCache.set(key, buf);
+  return buf;
+}
+
+/** YYYY-MM-DD → 通知書要的各種日期寫法 */
+function noticeDateParts(ymd) {
+  const [y, m, d] = String(ymd).split("-");
+  return {
+    minguo: `${Number(y) - 1911}年${m}月${d}日`,
+    year: y,
+    month: m,     // 補零：英文段落的 {{年}}/{{月}}/{{日}} 要印成 2026/12/25
+    day: d
+  };
+}
+
+/**
+ * 把一個人的行程湊成通知書欄位。
+ *
+ * 單程還是來回不用另外問 —— 第一階段已經在分「出境」和「入境」，
+ * 兩邊都有就是來回，只有出境就是單程。
+ */
+function buildNoticeFields({ items, person, englishName, destHint }) {
+  const mine = [...items.values()].filter(x => x.person === person);
+  const out = mine.find(x => x.category === "出境") || mine.find(x => x.category === "班機");
+  const back = mine.find(x => x.category === "入境");
+  if (!out) return { error: "noFlight" };
+
+  const kind = back ? "round" : "single";
+
+  // 目的地：指令指定的優先，其次出境那筆記到的，再其次回程那筆
+  const dest = lookupDestination(destHint)
+            || lookupDestination(out.destination)
+            || lookupDestination(back?.destination);
+  if (!dest) return { error: "noDestination", kind, out, back };
+
+  const company = resolveCompany(out.company || back?.company || "");
+  if (!company.item && company.ambiguous.length) {
+    return { error: "ambiguousCompany", ambiguous: company.ambiguous, kind };
+  }
+
+  const g = noticeDateParts(out.startDate);
+  const fields = {
+    公司名: company.item?.fullName || "",
+    人數: "1",
+    姓名: person,
+    英文名: englishName,
+    班機日期民國: g.minguo,
+    班機日期年: g.year, 班機日期月: g.month, 班機日期日: g.day,
+    班機代碼: out.flightNo || "",
+    班機起飛時間: out.depTime || "",
+    班機抵達時間: out.arrTime || "",
+    目的地: dest.city,
+    目的地原文: dest.en,
+    // 排車和報價不會出現在群組訊息，一律留白讓人印出來手寫。
+    // 填全形空格而不是空字串，列印時才有一段空白可以寫；
+    // 空字串會變成「本公司將於左右派專車」，連個空格都沒有。
+    接機時間: NOTICE_BLANK,
+    機票費含接送: NOTICE_BLANK,
+    行李限重: String(NOTICE_DEFAULT_BAGGAGE),
+    開票期限: ""
+  };
+
+  if (kind === "round") {
+    const r = noticeDateParts(back.startDate);
+    Object.assign(fields, {
+      回程班機日期民國: r.minguo,
+      回程班機日期年: r.year, 回程班機日期月: r.month, 回程班機日期日: r.day,
+      回程班機代碼: back.flightNo || "",
+      回程班機起飛時間: back.depTime || "",
+      回程班機抵達時間: back.arrTime || ""
+    });
+  }
+
+  // 開票期限是既有的分類，群組講過就會有一筆
+  const ticket = mine.find(x => x.category === "開票期限");
+  if (ticket) fields.開票期限 = formatDisplayDate(ticket.startDate);
+
+  // 留白的那兩欄是講好的，不算缺漏；其餘空的要提醒
+  const optional = new Set(["接機時間", "機票費含接送"]);
+  const missing = Object.entries(fields)
+    .filter(([k, v]) => !String(v).trim() && !optional.has(k))
+    .map(([k]) => k);
+
+  return { fields, kind, nat: dest.nat, company: company.item, out, back, missing };
+}
+
+/** 把 {{欄位}} 換成值，產出 docx */
+async function renderNotice(nat, kind, fields) {
+  const tpl = loadNoticeTemplate(nat, kind);
+  if (!tpl) return null;
+  const zip = await JSZip.loadAsync(tpl);
+  const entry = zip.file("word/document.xml");
+  if (!entry) return null;
+  let xml = await entry.async("string");
+  xml = xml.replace(/\{\{([^}]+)\}\}/g, (_, name) => xmlEscape(fields[name.trim()] ?? ""));
+  zip.file("word/document.xml", xml);
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+}
+
+/** 值要進 XML，&<> 一定要跳脫，不然公司名有 & 整份檔案就開不起來 */
+function xmlEscape(s) {
+  return String(s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** 刪掉某個群組所有的通知書連結與索引 */
+async function purgeGroupNotices(gid) {
+  let removed = 0;
+  for (const col of ["noticeLinks", "noticeIndex"]) {
+    const snap = await db.collection(col).where("gid", "==", gid).get();
+    for (let i = 0; i < snap.docs.length; i += 500) {
+      const batch = db.batch();
+      snap.docs.slice(i, i + 500).forEach(d => batch.delete(d.ref));
+      await batch.commit();
+    }
+    removed += snap.size;
+  }
+  if (removed) console.log(`🧹 已作廢 ${gid} 的 ${removed} 筆通知書連結`);
+  return removed;
+}
+
+/** 單純回一段文字。失敗就算了，絕對不改用 push —— push 要錢。 */
+async function replyText(replyToken, text) {
+  try {
+    await client.replyMessage(replyToken, buildTextMessage(text));
+  } catch (e) {
+    console.error("通知書 reply 失敗:", e.response?.data || e.message);
+  }
+  return null;
+}
+
+/**
+ * 拆 !通知書 後面的參數。
+ *
+ * 不依賴順序：中文的當姓名、英文的當護照名、對得到城市表的當目的地。
+ * 小姐打錯順序（先打英文名）也還是認得出來。
+ */
+function parseNoticeArgs(rest) {
+  const tokens = String(rest || "").trim().split(/[\s,，、]+/).filter(Boolean);
+  const cjk = [], latin = [];
+  for (const t of tokens) {
+    (/[一-鿿]/.test(t) ? cjk : latin).push(t);
+  }
+  let city = "", name = "";
+  for (const t of cjk) {
+    if (!city && lookupDestination(t)) city = t;
+    else if (!name) name = t;
+  }
+  // 只有一個中文詞而它剛好是城市名時，那應該是姓名不是城市
+  if (!name && city) { name = city; city = ""; }
+  return { name, englishName: latin.join(" ").toUpperCase(), city };
+}
+
+/** 台北時間某天的 23:59:59，用來算連結到期 */
+function endOfTaipeiDay(ymd, plusDays = 0) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return Date.UTC(y, m - 1, d + plusDays, 23, 59, 59) - 8 * 3600 * 1000;
+}
+
+/**
+ * !通知書 —— 產生通知書並回一個有效期連結。
+ *
+ * 同一個人重複打：欄位值沒變就回同一個連結（使用者要求「有輸出就不用
+ * 再輸出第二次，除非日期有更新」）；變了就換新的，舊連結同時失效。
+ */
+async function handleNoticeCommand({ gid, replyToken, rest }) {
+  const { name, englishName, city } = parseNoticeArgs(rest);
+
+  if (!name || !englishName) {
+    return replyText(replyToken,
+      "格式：!通知書 中文姓名 護照英文名\n例：!通知書 黎青松 LE THANH TUNG");
+  }
+
+  const st = await getScheduleState(gid);
+  await loadCompanyMaster();
+  const r = buildNoticeFields({ items: st.items, person: name, englishName, destHint: city });
+
+  if (r.error === "noFlight") {
+    return replyText(replyToken,
+      `找不到「${name}」的班機記錄。\n` +
+      `請先在群組貼出班機訊息，或確認姓名寫法和當初貼的一樣。`);
+  }
+  if (r.error === "noDestination") {
+    return replyText(replyToken,
+      `找不到「${name}」的目的地，沒辦法判斷要用哪一國的通知書。\n` +
+      `請補上城市：\n!通知書 ${name} ${englishName} 河內`);
+  }
+  if (r.error === "ambiguousCompany") {
+    return replyText(replyToken,
+      `公司對到 ${r.ambiguous.length} 家，不確定是哪一間：\n` +
+      r.ambiguous.slice(0, 5).map(x => `・${x.short}（${x.fullName}）`).join("\n") +
+      `\n請到後台把簡稱改成分得出來的寫法。`);
+  }
+  if (!r.fields.公司名) {
+    return replyText(replyToken,
+      `查不到「${r.out.company || "（訊息沒寫公司）"}」的公司全名。\n` +
+      `請先到後台「客戶主檔」把這家補上，通知書第一行要印全名。`);
+  }
+
+  const hash = crypto.createHash("sha1")
+    .update(JSON.stringify([r.nat, r.kind, r.fields])).digest("hex").slice(0, 16);
+  const idxId = `${safeFieldKey(gid)}__${safeFieldKey(name)}`;
+  const idxRef = db.collection("noticeIndex").doc(idxId);
+  const prev = await idxRef.get();
+
+  let token = prev.exists && prev.data().hash === hash ? prev.data().token : null;
+  const reused = Boolean(token);
+  const expiresAt = endOfTaipeiDay(r.out.startDate, NOTICE_LINK_GRACE_DAYS);
+
+  if (!token) {
+    token = crypto.randomBytes(9).toString("base64url");
+    await db.collection("noticeLinks").doc(token).set({
+      gid, person: name, nat: r.nat, kind: r.kind,
+      fields: r.fields, hash, expiresAt, createdAt: Date.now()
+    });
+    // 舊連結立刻失效，免得有人拿到內容已過時的那一份
+    if (prev.exists && prev.data().token) {
+      await db.collection("noticeLinks").doc(prev.data().token).delete().catch(() => {});
+    }
+    await idxRef.set({ gid, person: name, token, hash, updatedAt: Date.now() });
+  }
+
+  const f = r.fields;
+  const lines = [
+    `📄 ${NATION_LABEL[r.nat]}・${r.kind === "round" ? "來回" : "單程"}`,
+    f.公司名,
+    `${name}　${englishName}`,
+    "",
+    `出境 ${f.班機日期民國}　${f.班機代碼}`,
+    `　　 ${[f.班機起飛時間, f.班機抵達時間].filter(Boolean).join("-") || "（無時間）"} → ${f.目的地}`
+  ];
+  if (r.kind === "round") {
+    lines.push(
+      `入境 ${f.回程班機日期民國}　${f.回程班機代碼}`,
+      `　　 ${[f.回程班機起飛時間, f.回程班機抵達時間].filter(Boolean).join("-") || "（無時間）"}`
+    );
+  }
+  if (f.開票期限) lines.push(`開票期限 ${f.開票期限}`);
+  lines.push("", "接機時間、機票費留白，請列印後手寫。");
+  if (r.missing.length) lines.push(`⚠ 抓不到：${r.missing.join("、")}`);
+  lines.push(
+    "",
+    reused ? "（內容與上次相同，沿用同一個連結）" : "",
+    `${NOTICE_BASE_URL || ""}/n/${token}`,
+    `連結 ${formatDisplayDate(taipeiYMD(new Date(expiresAt + 8 * 3600 * 1000)))} 前有效`
+  );
+
+  console.log(`📄 通知書：${gid} ${name} ${r.nat}-${r.kind}${reused ? "（沿用）" : ""}`);
+  return replyText(replyToken, lines.filter(x => x !== undefined).join("\n").replace(/\n{3,}/g, "\n\n"));
+}
+
 /**
  * 行程群組的訊息入口。
  *
@@ -5785,6 +6412,17 @@ async function handleEvent(event) {
         replyToken,
         view: digestCmd[1] || "date"
       });
+    }
+
+    /*
+      !通知書 黎青松 LE THANH TUNG
+
+      和 !彙整 一樣，必須排在下面那行「! 開頭就 return」之前。
+    */
+    const noticeCmd = rawText.trim().match(/^!通知書\s*(.*)$/s);
+    if (noticeCmd) {
+      if (!NOTICE_ENABLED || !isScheduleGroup(gid)) return null;
+      return handleNoticeCommand({ gid, replyToken, rest: noticeCmd[1] });
     }
 
     if (rawText.trim().startsWith("!")) return null;

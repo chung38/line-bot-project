@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>客戶主檔 — LINE BOT 管理台</title><link rel="stylesheet" href="/css/style.css"/></head>
+<body><div class="layout"><aside class="sidebar"><div class="brand"><div class="brand-icon">🤖</div><div class="brand-text">LINE BOT<br><small>管理台</small></div></div><nav class="nav"><div class="nav-section">選單</div><a class="nav-link" href="/index.html"><span class="ni">📊</span>Dashboard</a>
+<a class="nav-link" href="/groups.html"><span class="ni">👥</span>群組設定</a>
+<a class="nav-link" href="/industries.html"><span class="ni">🏭</span>行業主檔</a>
+<a class="nav-link" href="/subscriptions.html"><span class="ni">🔑</span>授權管理</a>
+<a class="nav-link" href="/logs.html"><span class="ni">📋</span>操作紀錄</a>
+</nav></aside><div class="main">
+<div class="sidebar-overlay" id="sidebarOverlay"></div>
+<header class="topbar"><div style="display:flex;align-items:center;gap:10px"><button class="menu-toggle" id="menuToggle" aria-label="開啟選單">☰</button><div><div class="topbar-title">客戶主檔</div><div class="topbar-sub">通知書「此致 ○○○」所使用的公司全名</div></div></div></header>
+
+<div class="page"><div class="page-header"><h1>🏢 客戶主檔</h1><p>群組訊息裡只會出現簡稱（聚隆、欽大），這張表負責換成全名印在通知書上</p></div>
+
+<div class="panel"><div class="panel-header"><h2><span class="ph-icon">➕</span>新增 / 編輯客戶</h2><button id="resetCoBtn" class="btn btn-ghost btn-sm">✕ 清空</button></div>
+<form id="companyForm" class="form-grid">
+  <div class="form-group"><label>代碼</label><input id="coCode" type="text" class="field" placeholder="例如：CF、D15、E09-1"/><small>作為資料編號使用，建議填。留空會自動產生。</small></div>
+  <div class="form-group"><label>簡稱 *</label><input id="coShort" type="text" class="field" placeholder="例如：聚隆"/><small>機器人在群組訊息裡比對的就是這個。</small></div>
+  <div class="form-group full"><label>公司全名 *</label><input id="coFull" type="text" class="field" placeholder="例如：聚隆纖維股份有限公司"/><small>印在通知書第一行「此致 ○○○」。</small></div>
+  <div class="form-group full"><label>工作地址</label><input id="coAddress" type="text" class="field" placeholder="彰化縣芳苑鄉…"/></div>
+  <div class="form-group"><label>負責人</label><input id="coOwner" type="text" class="field"/></div>
+  <div class="form-group"><label>聯絡電話</label><input id="coTel" type="text" class="field"/></div>
+  <div class="form-group"><label>傳真電話</label><input id="coFax" type="text" class="field"/></div>
+  <div class="form-group full"><div class="btn-row">
+    <button type="submit" class="btn btn-primary">💾 儲存</button>
+    <button type="button" id="deleteCoBtn" class="btn btn-danger">🗑 刪除</button>
+  </div></div>
+</form></div>
+
+<!--
+  批次匯入。做這個是因為客戶名單在仲介系統裡本來就有，
+  一家一家手打 60 幾筆太蠢；直接從 Excel 選取範圍 Ctrl+C 貼進來最快。
+  一定要先看預覽再寫進資料庫 —— 貼錯欄位而直接覆蓋會很難救。
+-->
+<div class="panel"><div class="panel-header"><h2><span class="ph-icon">📥</span>批次匯入</h2><button id="toggleImportBtn" class="btn btn-ghost btn-sm">展開</button></div>
+<div id="importBody" hidden>
+  <p class="form-hint mb-16">
+    直接從 Excel 選取範圍複製，貼在下面即可（含標題列也沒關係，會自動辨識）。
+    認得的欄位標題：<code>編號／代碼</code>、<code>雇主／簡稱</code>、<code>全名／公司名稱</code>、<code>工作地址</code>、<code>負責人</code>、<code>聯絡電話</code>、<code>傳真電話</code>。
+    像「CF 聚隆」這種代碼和簡稱擠在同一格的，會自動拆開。
+  </p>
+  <div class="form-group full">
+    <textarea id="importText" class="field" rows="8" placeholder="序&#9;編號&#9;雇主&#9;工作地址&#9;負責人&#9;聯絡電話&#9;傳真電話&#10;1&#9;CF&#9;聚隆纖維股份有限公司&#9;彰化縣芳苑鄉後寮村工區路45號&#9;周文東&#9;04-8652321&#9;04-8659032"></textarea>
+  </div>
+  <div class="btn-row mb-16">
+    <button type="button" id="previewBtn" class="btn btn-secondary">👁 預覽</button>
+    <button type="button" id="importMergeBtn" class="btn btn-primary" disabled>📥 匯入（有就更新、沒有就新增）</button>
+    <button type="button" id="importReplaceBtn" class="btn btn-danger" disabled>♻️ 整批取代（刪掉沒出現在清單裡的）</button>
+  </div>
+  <div id="importPreview"></div>
+</div></div>
+
+<div class="panel"><div class="panel-header"><h2><span class="ph-icon">📋</span>客戶列表</h2><button class="btn btn-ghost btn-sm" onclick="loadCompanies()">🔄 重新整理</button></div>
+<div class="filter-bar">
+  <div class="search-wrap"><span class="search-icon">🔍</span><input id="coKeyword" type="text" class="field search-field" placeholder="搜尋代碼、簡稱、全名、負責人"/></div>
+  <select id="coFilter" class="field filter-select">
+    <option value="">全部</option>
+    <option value="__NOFULL__">缺公司全名</option>
+    <option value="__NOSHORT__">缺簡稱</option>
+  </select>
+  <span id="coCount" class="filter-count">— 筆</span>
+</div>
+<div id="companyList"></div></div>
+
+</div></div></div>
+<div id="toast" class="toast"></div>
+<script src="/js/common.js"></script><script src="/js/companies.js"></script></body></html>
