@@ -186,7 +186,12 @@ ul{list-style:none}
 }
 .ni{font-style:normal;font-size:15px;width:19px;text-align:center;flex:none}
 
-.main{display:flex;flex-direction:column;min-height:100vh}
+/*
+  min-width:0 不能拿掉。.main 是 grid 項目，預設 min-width:auto 代表這一欄
+  不會縮到比內容的最小寬度還窄 —— 所以 topbar 裡那排登入欄位會把整頁撐寬，
+  手機上變成整頁可以左右拖，而且 flex-wrap 也不會生效。
+*/
+.main{display:flex;flex-direction:column;min-height:100vh;min-width:0}
 
 .topbar{
   height:var(--topbar-h);
@@ -569,6 +574,17 @@ textarea.field{min-height:88px;resize:vertical;line-height:1.6}
   .filter-count{width:100%;margin-left:0}
   .topbar{padding:0 15px}
   .page-header h1{font-size:19px}
+}
+
+/*
+  Dashboard 的登入框。兩個 150px 的欄位加一顆按鈕排成一列不會折行，
+  在手機上把 topbar 撐到 561px，連帶整頁都能左右拖。
+  窄螢幕改成折到第二行、欄位自己分寬度。
+*/
+@media (max-width:640px){
+  .topbar{height:auto;flex-wrap:wrap;padding-top:10px;padding-bottom:10px;gap:10px}
+  .auth-box{width:100%}
+  .auth-box .field{width:auto;flex:1 1 0;min-width:0}
 }
 
 @media (max-width:480px){
