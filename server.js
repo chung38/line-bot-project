@@ -6587,9 +6587,11 @@ async function commitTicket(gid, ticket, caption, messageId) {
 }
 
 /** 有新的票或新的說明進來時，試著跟另一半配對 */
-async function tryPairTicket(gid, { ticket, caption, messageId }) {
+async function tryPairTicket(gid, { ticket, caption, messageId, bumpCount = false }) {
   const st = await loadPendingTickets(gid);
   let done = null;
+  // 辨識用掉的額度在這裡一起算，跟配對共用同一次讀寫，才不會互相覆蓋
+  if (bumpCount) st.count += 1;
 
   if (ticket) {
     const idx = st.captions.findIndex(c => !c.used);
@@ -6617,9 +6619,10 @@ async function tryPairTicket(gid, { ticket, caption, messageId }) {
 async function handleTicketImage({ gid, replyToken, messageId }) {
   if (!TICKET_OCR_ENABLED || !isScheduleGroup(gid)) return null;
 
-  const st = await loadPendingTickets(gid);
-  if (st.count >= TICKET_DAILY_LIMIT) {
-    console.warn(`🎫 ${gid} 今天已辨識 ${st.count} 張，超過上限，略過`);
+  // 只拿來看今天的額度。這份狀態不能留著用 —— 下面的辨識要跑十幾秒，
+  // 期間說明文字可能已經進來並寫進資料庫了。
+  if ((await loadPendingTickets(gid)).count >= TICKET_DAILY_LIMIT) {
+    console.warn(`🎫 ${gid} 今天已達辨識上限，略過`);
     return null;
   }
 
@@ -6632,9 +6635,14 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     return replyText(replyToken, `⚠️ 機票圖讀不到：${e.message}`);
   }
 
-  // 用掉的額度要算，不管認不認得出來 —— 錢已經花了
-  st.count += 1;
-  await savePendingTickets(gid, st);
+  /*
+    額度和配對一起做，而且要在辨識「之後」才重新讀狀態。
+
+    原本是辨識前讀、辨識後存，中間那十幾秒如果使用者把說明文字打進來，
+    存檔會用舊的那份把說明整個洗掉 —— 然後就找不到人可以配對，
+    明明圖和說明都送了，機器人卻只回「讀到機票」。
+  */
+  const done = await tryPairTicket(gid, { ticket: out.ok ? out.ticket : null, messageId, bumpCount: true });
 
   // 真的壞掉要講。安靜失敗的話，根本分不出是壞了還是還沒部署
   if (!out.ok) {
@@ -6643,8 +6651,6 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
   }
   // 讀得動但不是機票：安靜略過，一般照片不該在群組裡被念
   if (!out.ticket) return null;
-
-  const done = await tryPairTicket(gid, { ticket: out.ticket, messageId });
   if (done) return replyText(replyToken, describeTicketResult(done));
 
   // 讀到票但還沒有對應的說明文字：回報讀到什麼，順便講下一步要打什麼
