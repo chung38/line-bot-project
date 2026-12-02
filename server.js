@@ -6089,9 +6089,9 @@ async function downloadLineImage(messageId) {
 const TICKET_PROMPT = `你在看一張機票行程單（電子機票、訂位確認、登機證都算）的截圖。
 
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"isTicket":true,"passenger":"","baggage":"","hold":false,"flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
+{"isTicket":true,"passenger":"","baggage":"","hold":false,"holdDeadline":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
 
-不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","baggage":"","hold":false,"flights":[]}。
+不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","baggage":"","hold":false,"holdDeadline":"","flights":[]}。
 
 baggage    托運行李限重的公斤數，只要數字，例如 20。
            圖上常寫成 Baggage 20kg、Hành lý 20kg、托運 20KG。
@@ -6100,6 +6100,12 @@ hold       這張票還沒付款、隨時會被取消 → true；已經出票確
            看訂位狀態那一欄：HOLD、未付款、Unpaid、Pending、
            「will be cancelled if no payment is made before…」都算 true。
            寫 Confirmed、已出票、Ticketed、Đã xác nhận 而且沒有付款期限的才是 false。
+holdDeadline  hold 是 true 時，圖上寫的付款期限（過了沒付款就取消的那個時間），
+           換成 "YYYY-MM-DD HH:MM"；圖上只有日期沒有時間就只寫 "YYYY-MM-DD"。
+           例如「cancelled if no payment is made before 16:22 02/12/2026」→ "2026-12-02 16:22"。
+           越南、歐洲的訂位系統數字日期是「日/月/年」，02/12/2026 是 12 月 2 日，不是 2 月 12 日。
+           付款期限一定在第一段班機之前，通常離訂位日期（Booking Date）只有一兩天，
+           拿這兩點判斷日和月哪個是哪個。hold 是 false 或圖上沒寫，就留空字串。
 
 passenger  旅客的護照英文姓名，照圖上原樣，例如 NGUYEN, VAN LUU 或 BUI, THI HONG。
            只有這個欄位要英文，看不到就留空字串。
@@ -6136,10 +6142,14 @@ async function extractTicketFromImage(buffer, mime = "image/jpeg") {
           { role: "system", content: TICKET_PROMPT },
           {
             role: "user",
-            content: [{
-              type: "image_url",
-              image_url: { url: `data:${mime};base64,${buffer.toString("base64")}` }
-            }]
+            content: [
+              // 給今天日期，模型才判斷得出 02/12 是哪一天（付款期限一定在今天前後）
+              { type: "text", text: `今天是 ${taipeiYMD()}（台北時間）。` },
+              {
+                type: "image_url",
+                image_url: { url: `data:${mime};base64,${buffer.toString("base64")}` }
+              }
+            ]
           }
         ]
       },
@@ -6177,12 +6187,56 @@ function normalizeTicket(raw) {
     .filter(f => f.date && f.flightNo)
     .sort((a, b) => a.date.localeCompare(b.date));
   if (!flights.length) return null;
+  const hold = raw.hold === true;
   return {
     passenger: String(raw.passenger || "").trim().slice(0, 60),
     baggage: String(raw.baggage || "").replace(/[^\d]/g, "").slice(0, 3),
-    hold: raw.hold === true,
+    hold,
+    // 只有沒付款的票才有付款期限；Firestore 不收 undefined，沒有就存 null
+    holdDeadline: hold ? normalizeHoldDeadline(raw.holdDeadline, flights[0].date, taipeiYMD()) : null,
     flights
   };
+}
+
+/**
+ * 付款期限 →  { date:"YYYY-MM-DD", time:"HH:MM" 或 "" }，不合理就回 null。
+ *
+ * 越南、歐洲的訂位系統把日期寫成 02/12/2026（日/月/年），
+ * 提示詞講了，模型還是偶爾會讀成 2 月 12 日。
+ * 合理的付款期限一定落在「一個月內」到「第一段班機」之間 ——
+ * 不在範圍內就把月和日對調再試一次，還是不合理就不顯示。
+ * 寧可不講，也不要在群組裡講錯一個會讓訂位被取消的時間。
+ */
+function normalizeHoldDeadline(v, firstFlightYMD, todayYMD) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T]+(\d{1,2})\s*[:：]\s*(\d{2}))?/.exec(String(v || "").trim());
+  if (!m) return null;
+  const [, y, a, b, hh, mm] = m;
+  const time = hh !== undefined && Number(hh) <= 23 && Number(mm) <= 59
+    ? `${String(Number(hh)).padStart(2, "0")}:${mm}` : "";
+  const plausible = (mo, d) => {
+    if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth(Number(y), mo)) return "";
+    const ymd = `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    if (firstFlightYMD && ymd > firstFlightYMD) return "";
+    if (daysBetween(ymd, todayYMD) > 31) return "";
+    return ymd;
+  };
+  const date = plausible(Number(a), Number(b)) || plausible(Number(b), Number(a));
+  return date ? { date, time } : null;
+}
+
+/** 「12/2 16:22 前沒付款就會取消。」；時間已經過了要另外講 */
+function holdDeadlineLines(dl, now = Date.now()) {
+  if (!dl?.date) return [];
+  const [y, mo, d] = dl.date.split("-").map(Number);
+  const lines = [`${mo}/${d}${dl.time ? " " + dl.time : ""} 前沒付款就會取消。`];
+  /*
+    貼的時候期限已經過了，最需要被看到 —— 位子可能已經沒了。
+    有時間就比到分鐘（以台北時間算）；只有日期就比到那天結束。
+  */
+  const [hh, mi] = dl.time ? dl.time.split(":").map(Number) : [23, 59];
+  const deadline = Date.UTC(y, mo - 1, d, hh, mi) - 8 * 3600 * 1000;
+  if (now > deadline) lines.push("（這個時間已經過了，請確認訂位還在）");
+  return lines;
 }
 
 /**
@@ -6776,7 +6830,9 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
   // 只回讀到什麼就好。小姐本來就會接著打公司和姓名，不用每張票都提醒一次。
   return replyText(replyToken,
     [`🎫 讀到機票${t.passenger ? `　${t.passenger}` : ""}`, ...legs,
-     ...(t.hold ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書"] : [])].join("\n"));
+     ...(t.hold
+       ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書", ...holdDeadlineLines(t.holdDeadline)]
+       : [])].join("\n"));
 }
 
 
