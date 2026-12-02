@@ -4735,7 +4735,7 @@ function buildScheduleExtractPrompt(todayYMD) {
 
 # 輸出格式
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":"","baggage":""}]}
+{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":"","baggage":"","tentative":false}]}
 
 沒有任何可抽出的行程時輸出 {"items":[]}。
 
@@ -4770,6 +4770,33 @@ pickup      接機／派車時間，格式 YYYY/MM/DD HH:MM-HH:MM。
 baggage     托運行李限重的公斤數，只要數字。
             「拖運20KG+手提7KG」→ 20（要托運那個，不是手提的 7）。
             「行李20公斤」→ 20。廉航和一般航空不一樣，訊息沒寫就留空，不要自己填常見值。
+
+# 【最重要】確定的事，還是只是在問？
+仲介群組裡大量訊息是在跟工人商量，不是在宣布已經訂好的事。
+把「已經成立的」和「還在問的」混在一起，會害人印出一張沒有人訂的機票通知書。
+
+tentative  這筆只是提議、假設、或還在等工人回覆 → true；已經確定 → false。
+
+判成 true（這些不是行程，是選項）：
+・開頭或句中有「如果／假如／若／想搭／想改／要不要／可以選／建議／考慮」
+・在講價差而不是在講安排：「要補機票差額 2300 元」「補差額大約 2500 元台幣」
+・在徵詢意見：「看工人有沒有問題」「看工人有沒有意見」「問一下他要不要」
+  例：「如果黃文中想搭一般航空的早班機出境，1/8 BR397 0915-1135 桃園-河內
+      要補機票差額2300元」
+      → 這是一個還沒成立的替代方案，tentative true。
+
+判成 false（這些是已經成立的事）：
+・「訂了／已訂／改訂／確定／開好票／出票了／已安排」
+・單純陳述安排，沒有條件句：「聚隆黎青松 8/24 返鄉」
+
+同一則訊息可以同時有兩種，要分開判，不要整則一起算：
+  「黃文中改訂1/6廉航桃園午班機出境
+    看工人有沒有意見，如果要搭一般航空早班機要補差額大約2500元台幣」
+  → 只輸出一筆：出境 1/6（tentative false）。
+    後面那個「一般航空早班機」是假設，連那一筆都不要輸出。
+
+拿不準的時候填 true。少記一筆，人看到群組訊息還會自己補；
+記錯一筆，通知書就直接印出去了。
 
 # 日期規則
 ・民國年要換算：114年=2025、115年=2026、116年=2027。
@@ -5663,8 +5690,22 @@ async function recordScheduleFromMessage(gid, text, messageId) {
   const seenInThisMessage = new Set();
   // 這則訊息記到哪些人，後面要拿來跟待配對的機票對上護照英文名
   const recorded = new Set();
+  const skipped = [];
 
   for (const r of raw) {
+    /*
+      還在跟工人商量的不記。
+
+      「如果想搭一般航空早班機，1/8 BR397…要補差額2300元」這種句子裡
+      有完整的日期和班機號，看起來跟真的訂好一模一樣。記下去的話，
+      它會以「同一人同方向」的身分蓋掉真正訂好的那班，
+      然後通知書就印出一張沒有人訂的機票。
+    */
+    if (r?.tentative === true) {
+      skipped.push(`${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`);
+      continue;
+    }
+
     const item = normalizeScheduleItem(r, todayYMD, text, messageId);
     if (!item) continue;
 
@@ -5683,9 +5724,13 @@ async function recordScheduleFromMessage(gid, text, messageId) {
     changed++;
   }
 
+  if (skipped.length) {
+    console.log(`💭 略過還在商量的 ${skipped.length} 筆：`, gid, skipped.join("、"));
+  }
   if (changed) {
     console.log(`🗓️ 記錄行程 ${changed} 筆：`, gid,
-      raw.map(r => `${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`).join("、"));
+      raw.filter(r => r?.tentative !== true)
+         .map(r => `${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`).join("、"));
     await persistSchedule(gid);
   }
   return { changed, people: [...recorded] };
@@ -5964,13 +6009,17 @@ async function downloadLineImage(messageId) {
 const TICKET_PROMPT = `你在看一張機票行程單（電子機票、訂位確認、登機證都算）的截圖。
 
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"isTicket":true,"passenger":"","baggage":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
+{"isTicket":true,"passenger":"","baggage":"","hold":false,"flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
 
-不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","baggage":"","flights":[]}。
+不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","baggage":"","hold":false,"flights":[]}。
 
 baggage    托運行李限重的公斤數，只要數字，例如 20。
            圖上常寫成 Baggage 20kg、Hành lý 20kg、托運 20KG。
            那是托運的，不要抓手提（7kg）。看不到就留空字串。
+hold       這張票還沒付款、隨時會被取消 → true；已經出票確認 → false。
+           看訂位狀態那一欄：HOLD、未付款、Unpaid、Pending、
+           「will be cancelled if no payment is made before…」都算 true。
+           寫 Confirmed、已出票、Ticketed、Đã xác nhận 而且沒有付款期限的才是 false。
 
 passenger  旅客的護照英文姓名，照圖上原樣，例如 NGUYEN, VAN LUU 或 BUI, THI HONG。
            只有這個欄位要英文，看不到就留空字串。
@@ -6051,6 +6100,7 @@ function normalizeTicket(raw) {
   return {
     passenger: String(raw.passenger || "").trim().slice(0, 60),
     baggage: String(raw.baggage || "").replace(/[^\d]/g, "").slice(0, 3),
+    hold: raw.hold === true,
     flights
   };
 }
@@ -6527,7 +6577,8 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}`);
   // 只回讀到什麼就好。小姐本來就會接著打公司和姓名，不用每張票都提醒一次。
   return replyText(replyToken,
-    [`🎫 讀到機票${t.passenger ? `　${t.passenger}` : ""}`, ...legs].join("\n"));
+    [`🎫 讀到機票${t.passenger ? `　${t.passenger}` : ""}`, ...legs,
+     ...(t.hold ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書"] : [])].join("\n"));
 }
 
 /** 配對成功後回一則，讓人當場看得到抓到什麼 */
