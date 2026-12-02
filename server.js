@@ -6450,13 +6450,21 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     英文名優先用指令打的；沒打就找機票圖存下來的。
     機票上本來就印著護照英文名，讀得到就沒必要再叫人打一次。
   */
-  let englishName = typed;
-  if (!englishName) {
-    const saved = await db.collection("workerNames")
-      .doc(`${safeFieldKey(gid)}__${safeFieldKey(name)}`).get()
-      .catch(() => null);
-    englishName = saved?.exists ? (saved.data().englishName || "") : "";
-  }
+  const saved = await db.collection("workerNames")
+    .doc(`${safeFieldKey(gid)}__${safeFieldKey(name)}`).get()
+    .catch(() => null);
+  const onTicket = saved?.exists ? (saved.data().englishName || "") : "";
+
+  let englishName = typed || onTicket;
+
+  /*
+    打了就用打的 —— 機票也可能被辨識錯，人工輸入優先。
+    但兩邊不一樣時要講一聲：打錯一個字母會直接印在發給工廠和工人的文件上。
+    比對前先把標點和大小寫正規化，不然機票的「BUI, THI HONG」和手打的
+    「BUI THI HONG」每次都會誤報。
+  */
+  const flat = s => String(s).toUpperCase().replace(/[^A-Z ]/g, " ").replace(/\s+/g, " ").trim();
+  const nameMismatch = typed && onTicket && flat(typed) !== flat(onTicket) ? onTicket : "";
   if (!englishName) {
     // 群組裡還有沒配對的機票時，要講的是「先打公司+姓名」，而不是叫人手打英文名
     const pend = await loadPendingTickets(gid).catch(() => null);
@@ -6542,6 +6550,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     );
   }
   if (f.開票期限) lines.push(`開票期限 ${f.開票期限}`);
+  if (nameMismatch) lines.push(`⚠️ 機票上是「${nameMismatch}」，這份用你打的`);
   if (f.接機時間.trim()) lines.push(`接機 ${f.接機時間.trim()}`);
   if (f.機票費含接送.trim()) lines.push(`機票+接送 NT$${f.機票費含接送.trim()}`);
 
