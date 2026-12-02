@@ -26,12 +26,46 @@ window.AdminCommon = (() => {
     const u = document.getElementById('authUser'), p = document.getElementById('authPass');
     if (u) u.value = getUser(); if (p) p.value = getPass();
   }
-  function saveAuth() {
+  /*
+    存完要真的試一次。
+
+    原本只是寫進 localStorage 就報「已儲存」，但那只代表字串存進瀏覽器，
+    跟帳密對不對完全無關 —— 使用者看到綠色勾勾，一換頁卻跳「登入已失效」，
+    根本不知道是打錯字還是系統壞了。現在存完立刻打一支最輕的 API 驗證，
+    成功才說成功，失敗就直接講是帳密不對，並且把剛存的清掉。
+  */
+  async function saveAuth() {
     const u = document.getElementById('authUser'), p = document.getElementById('authPass');
     if (!u || !p) return;
-    localStorage.setItem('adminUser', u.value.trim() || 'admin');
-    localStorage.setItem('adminPass', p.value);
-    toast('✅ 登入資訊已儲存');
+
+    const user = u.value.trim() || 'admin';
+    const pass = p.value;
+    localStorage.setItem('adminUser', user);
+    localStorage.setItem('adminPass', pass);
+
+    // Render 的環境變數貼上時很容易多一個看不見的空白，密碼會整個對不上
+    if (pass !== pass.trim()) {
+      toast('⚠️ 密碼開頭或結尾有空白，確定是這樣嗎？', true);
+    }
+
+    const btn = document.getElementById('saveAuthBtn');
+    const label = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '驗證中…'; }
+    try {
+      const res = await fetch('/admin/constants', { headers: { Authorization: getAuth() } });
+      if (res.status === 401 || res.status === 403) {
+        localStorage.removeItem('adminPass');
+        toast('❌ 帳號或密碼不對，沒有登入成功', true);
+      } else if (!res.ok) {
+        toast(`⚠️ 伺服器回應 ${res.status}，請稍後再試`, true);
+      } else {
+        toast('✅ 登入成功');
+      }
+    } catch {
+      toast('⚠️ 連不上伺服器，請確認網路或稍後再試', true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = label; }
+    }
   }
 
   let _toastTimer = null;
@@ -119,6 +153,11 @@ window.AdminCommon = (() => {
     loadAuthInputs();
     const btn = document.getElementById('saveAuthBtn');
     if (btn) btn.addEventListener('click', saveAuth);
+    // 手機上按鈕比較難按，打完密碼直接按 Enter 也能送出
+    ['authUser', 'authPass'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveAuth(); } });
+    });
     initTabs('#subTabs');
     initNav();
     initMobileMenu();   // 要在 initNav 之後，新插入的連結才會綁到關閉選單
