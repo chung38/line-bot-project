@@ -6181,20 +6181,52 @@ function normalizeTicket(raw) {
  * 公司用客戶主檔比對（最長的優先，才不會「聚隆」被「聚」搶走），
  * 剩下的中文取到關鍵字為止當姓名。
  */
+/**
+ * 從「聚隆阮文劉離境班機」這種黏在一起的字串前面切出公司。
+ *
+ * 不要自己比對 short 和 code —— 客戶主檔如果只匯了全名沒匯簡稱，
+ * 那樣會整個對不到，而 resolveCompany 明明查得到（它有全名的後備比對）。
+ * 這裡改成拿前綴去問 resolveCompany，取「問得到而且只有一家」的最長那個。
+ *
+ * 回傳使用者實際打的那段當公司，不是正式全名 —— 彙整顯示比較短，
+ * 而且後面要用時 resolveCompany 一樣查得到。
+ */
+/**
+ * 這段文字「本身」是不是一家公司的名字？
+ *
+ * 不能用 resolveCompany —— 它是雙向包含比對（給群組訊息裡夾雜公司名用的），
+ * 所以「聚隆阮文劉」也會對到聚隆，切出來的公司就會把人名一起吃掉。
+ * 切字需要的是嚴格比對：要嘛完全相同，要嘛公司名以這段開頭。
+ */
+function isCompanyName(text) {
+  const key = normalizeCompanyKey(text);
+  if (key.length < 2) return false;
+  return companyMasterDocs.some(x => {
+    if (x.enabled === false) return false;
+    return [x.short, x.code, x.fullName].some(v => {
+      const n = normalizeCompanyKey(v);
+      return n && (n === key || n.startsWith(key));
+    });
+  });
+}
+
+function splitCompanyPrefix(raw) {
+  for (let len = Math.min(8, raw.length - 1); len >= 2; len--) {
+    const head = raw.slice(0, len);
+    if (!/^[一-鿿A-Za-z0-9-]+$/.test(head)) continue;
+    if (isCompanyName(head)) return { company: head, rest: raw.slice(len) };
+  }
+  return null;
+}
+
 function parseTicketCaption(text) {
   const raw = String(text || "").normalize("NFKC").replace(/\s+/g, "");
   if (!raw || raw.length > 40) return null;
 
-  let company = "", rest = raw;
-  const names = companyMasterDocs
-    .filter(x => x.enabled !== false)
-    .flatMap(x => [x.short, x.code].filter(Boolean))
-    .sort((a, b) => b.length - a.length);
-  for (const n of names) {
-    const i = raw.indexOf(n);
-    if (i >= 0) { company = n; rest = raw.slice(0, i) + raw.slice(i + n.length); break; }
-  }
-  if (!company) return null;
+  const split = splitCompanyPrefix(raw);
+  if (!split) return null;
+  const company = split.company;
+  const rest = split.rest;
 
   // 姓名取到關鍵字前面為止
   const m = /^[一-鿿]{2,6}/.exec(
@@ -6437,21 +6469,16 @@ function parseNoticeArgs(rest) {
   /*
     也認公司，而且認得出黏在一起的寫法（「聚泰裴氏紅」）。
     有公司就能當場把還沒對到人的機票接起來，不用先去打一遍說明文字。
+    比對走 splitCompanyPrefix，跟機票說明那邊同一套，
+    這樣客戶主檔只有全名沒有簡稱時也認得出來。
   */
-  const shorts = companyMasterDocs
-    .filter(x => x.enabled !== false)
-    .map(x => x.short).filter(Boolean)
-    .sort((a, b) => b.length - a.length);
-
   let company = "", city = "", name = "";
   for (let tok of cjk) {
     if (!company) {
-      const hit = shorts.find(s => tok.startsWith(s) || tok === s);
-      if (hit) {
-        company = hit;
-        tok = tok.slice(hit.length);
-        if (!tok) continue;
-      }
+      // 整個詞就是公司名（「!通知書 聚泰 裴氏紅」這種分開打的）
+      if (isCompanyName(tok) && !lookupDestination(tok)) { company = tok; continue; }
+      const split = splitCompanyPrefix(tok);
+      if (split) { company = split.company; tok = split.rest; }
     }
     if (!city && lookupDestination(tok)) city = tok;
     else if (!name) name = tok;
