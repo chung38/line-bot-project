@@ -5946,9 +5946,10 @@ async function maybeSendDigest(gid, replyToken) {
   if (dropped) st.items = kept;
 
   const total = st.items.size;
-  const body = kind === "monthly"
+  const pairs = await findSimilarNames(gid, st.items).catch(() => []);
+  const body = withSimilarNameNotes(kind === "monthly"
     ? buildMonthlyDigest(st.items, todayYMD)
-    : buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS);
+    : buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS), pairs);
 
   /*
     沒有任何項目時不送空彙整，但「這一期」仍然標記成已發，
@@ -6006,10 +6007,12 @@ async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
     return null;
   }
 
-  const body =
+  const pairs = await findSimilarNames(gid, st.items).catch(() => []);
+  const body = withSimilarNameNotes(
     view === "分類" ? buildMonthlyDigest(st.items, todayYMD, "📋 依分類彙整") :
     view === "人"   ? buildPersonDigest(st.items, todayYMD) :
-                      buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS);
+                      buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS),
+    pairs);
 
   await sendDigestReply(replyToken, gid, clampDigest(body, total));
   console.log("📋 手動彙整：", gid, `${total} 筆`, view);
@@ -6430,12 +6433,30 @@ function passportFor(ticket, person) {
  * 差一個字的不擋，交給後面的日期和護照名檢查；護照名本身還是要完全一樣才給。
  */
 function zhNameSimilar(a, b) {
-  if (!a || !b) return false;
-  if (a === b) return true;
-  if (a.length !== b.length || a.length < 3) return false;
-  let same = 0;
-  for (let i = 0; i < a.length; i++) if (a[i] === b[i]) same++;
-  return same >= a.length - 1;
+  return Boolean(a) && Boolean(b) && (a === b || zhNameClose(a, b));
+}
+
+/**
+ * 兩個不一樣的中文名只差一個字：打錯、同音字（蘇替拉／蘇替菈）、多打或少打一個字。
+ * 三個字以上才比 —— 兩個字的名字差一個字就是一半，「福吉／福利」不能算像。
+ */
+function zhNameClose(a, b) {
+  const x = [...String(a || "")], y = [...String(b || "")];
+  if (!x.length || !y.length || a === b) return false;
+  if (Math.min(x.length, y.length) < 3 || Math.abs(x.length - y.length) > 1) return false;
+  if (x.length === y.length) {
+    let diff = 0;
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i] && ++diff > 1) return false;
+    return true;
+  }
+  const [s, l] = x.length < y.length ? [x, y] : [y, x];
+  let i = 0, j = 0, skipped = false;
+  while (i < s.length && j < l.length) {
+    if (s[i] === l[j]) { i++; j++; continue; }
+    if (skipped) return false;
+    skipped = true; j++;
+  }
+  return true;
 }
 function ticketExcludes(ticket, person) {
   const ps = ticket?.passengers || [];
@@ -6685,10 +6706,70 @@ function flatPassport(s) {
  */
 async function passportConflicts(gid, person, passenger) {
   if (!passenger) return false;
+  const known = await knownPassport(gid, person);
+  return Boolean(known) && flatPassport(known) !== flatPassport(passenger);
+}
+
+/** 這個人記過的護照英文名，沒有就空字串 */
+async function knownPassport(gid, person) {
   const doc = await db.collection("workerNames")
     .doc(`${safeFieldKey(gid)}__${safeFieldKey(person)}`).get().catch(() => null);
-  const known = doc?.exists ? doc.data().englishName || "" : "";
-  return Boolean(known) && flatPassport(known) !== flatPassport(passenger);
+  return doc?.exists ? doc.data().englishName || "" : "";
+}
+
+/**
+ * 同一天、中文名很像的兩個人 —— 可能是同一個人被打成兩種寫法。
+ *
+ * 中文名常打錯，英文名比較準，所以拿英文名把關：
+ *   ・兩邊都記過英文名、而且不一樣 → 就是兩個人（阮文劉／阮文和），不提醒
+ *   ・兩邊英文名一樣 → 幾乎確定是同一人，提醒裡直接講
+ *   ・其他（至少一邊沒有英文名）→ 提醒去確認
+ * 兩邊都寫了公司、公司又不一樣的也不提醒；其中一邊沒寫公司的照樣比。
+ *
+ * onlyPerson：只找跟這個人有關的（!通知書 用）。回傳 [{ date, a, b, same }]
+ */
+async function findSimilarNames(gid, items, { onlyPerson = "" } = {}) {
+  const byDate = new Map();
+  for (const it of items.values()) {
+    if (!it.person) continue;
+    if (!byDate.has(it.startDate)) byDate.set(it.startDate, new Map());
+    const day = byDate.get(it.startDate);
+    if (!day.has(it.person)) day.set(it.person, it);
+  }
+  const cache = new Map();
+  const passport = async p => {
+    if (!cache.has(p)) cache.set(p, await knownPassport(gid, p));
+    return cache.get(p);
+  };
+
+  const found = [];
+  for (const [date, day] of [...byDate].sort()) {
+    const people = [...day.values()];
+    for (let i = 0; i < people.length; i++) {
+      for (let j = i + 1; j < people.length; j++) {
+        const a = people[i], b = people[j];
+        if (onlyPerson && a.person !== onlyPerson && b.person !== onlyPerson) continue;
+        if (!zhNameClose(a.person, b.person)) continue;
+        if (a.company && b.company && a.company !== b.company) continue;
+        const [ea, eb] = [await passport(a.person), await passport(b.person)];
+        if (ea && eb && flatPassport(ea) !== flatPassport(eb)) continue;
+        found.push({ date, a: a.person, b: b.person, same: Boolean(ea && eb) });
+      }
+    }
+  }
+  return found;
+}
+
+/** 彙整標題下面插一段提醒（三種檢視都適用；放最上面才不會被長度上限截掉） */
+function withSimilarNameNotes(body, pairs) {
+  if (!body || !pairs.length) return body;
+  const lines = body.split("\n");
+  const notes = ["", "⚠️ 名字很像，請確認是不是同一人"];
+  for (const p of pairs.slice(0, 6)) {
+    notes.push(`${formatDisplayDate(p.date)}　${p.a}／${p.b}${p.same ? "（英文名一樣，應該是同一人）" : ""}`);
+  }
+  if (pairs.length > 6) notes.push(`⋯⋯ 還有 ${pairs.length - 6} 組`);
+  return [lines[0], ...notes, ...lines.slice(1)].join("\n");
 }
 
 /**
@@ -7130,6 +7211,17 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
   lines.push("");
   if (blank.length) lines.push(`${blank.join("、")}留白，請列印後手寫。`);
   if (r.missing.length) lines.push(`⚠ 抓不到：${r.missing.join("、")}`);
+
+  // 列印前最後一道關：同一天有個名字很像的人，可能是同一個工人打成兩種寫法
+  const similar = (await findSimilarNames(gid, st.items, { onlyPerson: name }).catch(() => []))
+    .filter(p => p.date === r.out.startDate);
+  for (const p of similar) {
+    const other = p.a === name ? p.b : p.a;
+    lines.push(p.same
+      ? `⚠ 同一天還有「${other}」，英文名一樣，應該是同一人，記錄可能重複了`
+      : `⚠ 同一天還有「${other}」，名字很像，確認不是同一人再發`);
+  }
+
   lines.push(
     "",
     reused ? "（內容與上次相同，沿用同一個連結）" : "",
