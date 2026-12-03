@@ -6932,7 +6932,12 @@ async function renderNotice(nat, kind, fields) {
   const entry = zip.file("word/document.xml");
   if (!entry) return null;
   let xml = await entry.async("string");
-  xml = xml.replace(/\{\{([^}]+)\}\}/g, (_, name) => xmlEscape(fields[name.trim()] ?? ""));
+  /*
+    範本有、存下來的資料沒有的欄位，印手寫底線而不是空白。
+    連結存的是產生當下的欄位；之後範本加了新欄位（例如出發機場），
+    舊連結點開會變成「由起飛」「→ 曼谷」這種缺一塊的句子。
+  */
+  xml = xml.replace(/\{\{([^}]+)\}\}/g, (_, name) => xmlEscape(fields[name.trim()] ?? NOTICE_BLANK));
   zip.file("word/document.xml", xml);
   return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
 }

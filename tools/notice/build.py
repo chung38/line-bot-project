@@ -59,6 +59,33 @@ def cell(w, inner, fill=None, valign="center"):
     shd = f'<w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>' if fill else ""
     return f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/>{shd}<w:vAlign w:val="{valign}"/></w:tcPr>{inner}</w:tc>'
 
+BOX_SPACE_PT = 6                  # 框線到文字的距離（pt）
+BOX_IND = BOX_SPACE_PT * 20       # 左右縮排＝這段距離，框線剛好落在版心邊緣，跟「此致」那條線對齊
+
+def br(sz):
+    """換行也要帶字級：沒帶的換行用預設 12pt，小字那一行會被撐高"""
+    return (f'<w:r><w:rPr><w:rFonts w:ascii="{LATIN_FONT}" w:hAnsi="{LATIN_FONT}" w:eastAsia="{ZH_FONT}" w:cs="{THAI_FONT}"/>'
+            f'<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/></w:rPr><w:br/></w:r>')
+
+def box(lines, color, sz, fill, before=0, line=288, align=None):
+    """
+    一個框＝一個段落：框線、底色都掛在段落上，行與行用換行分開。
+
+    為什麼不用表格：手機的檢視器會忽略表格設定的寬度，把每個表格縮到剛好包住內容，
+    綠框、灰框、橘框就寬窄不一。段落在任何檢視器都佔滿整行，左右邊才對得齊。
+    整個框只用一個段落 —— 拆成好幾段的話，有些檢視器會每一段各畫一個框。
+    lines：[(xml, 這一行的字級), …]
+    """
+    bdr = "".join(f'<w:{side} w:val="single" w:sz="{sz}" w:space="{BOX_SPACE_PT}" w:color="{color}"/>'
+                  for side in ("top", "left", "bottom", "right"))
+    ppr = (f'<w:pPr><w:keepLines/><w:pBdr>{bdr}</w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>'
+           f'<w:snapToGrid w:val="0"/><w:spacing w:before="{before}" w:after="0" w:line="{line}" w:lineRule="auto"/>'
+           f'<w:ind w:left="{BOX_IND}" w:right="{BOX_IND}"/>' + (f'<w:jc w:val="{align}"/>' if align else "") + '</w:pPr>')
+    body = ""
+    for i, (xml, size) in enumerate(lines):
+        body += xml + (br(size) if i < len(lines) - 1 else "")
+    return f'<w:p>{ppr}{body}</w:p>'
+
 def build_body(key):
     nat, kind = key.split("-")
     T = TEXT[key]
@@ -68,15 +95,11 @@ def build_body(key):
     parts.append(para(run("此致 ", 30, BODY, True) + runs("{{公司名}}", 30, BODY, True),
                       after=160, border_bottom=(12, GREEN)))
 
-    # 摘要表
-    c1 = 1700; c2 = PAGE_W - c1
-    rows = ""
+    # 摘要（綠框）：標籤用全形空白補到四個字寬，各列的值就會對齊（中文每個字一樣寬，不靠定位點）
+    rows = []
     for label, value in summary_rows(key):
-        rows += ('<w:tr><w:trPr><w:cantSplit/></w:trPr>'
-                 + cell(c1, para(run(label, 22, GREEN), line=240), fill=MINT)
-                 + cell(c2, para(runs(value, 24, BODY), line=240))
-                 + '</w:tr>')
-    parts.append(table(rows, [c1, c2], borders(GREEN, 12, (GREEN_LINE, 4))))
+        rows.append((run(label.ljust(4, "　") + "　", 22, GREEN, True) + runs(value, 24, BODY), 24))
+    parts.append(box(rows, GREEN, 12, MINT, line=340))
 
     # 段落
     for title, k in SECTIONS[kind]:
@@ -87,26 +110,16 @@ def build_body(key):
 
     # 行李（＋車行電話）灰框
     zh, local = T["bag"]
-    inner = para(run("行李規定：", 22, BODY, True) + runs(zh, 22, BODY), after=40, line=264)
-    inner += para(runs(local, 19, LOCAL), after=0, line=252)
+    lines = [(run("行李規定：", 22, BODY, True) + runs(zh, 22, BODY), 22), (runs(local, 19, LOCAL), 19)]
     if "contact" in T:
         zc, lc = T["contact"]
-        inner += para(runs(zc, 21, BODY), before=80, after=20, line=252)
-        inner += para(runs(lc, 19, LOCAL), line=252)
-    parts.append(para("", before=0, after=100, line=240))
-    parts.append(table('<w:tr><w:trPr><w:cantSplit/></w:trPr>' + cell(PAGE_W, inner, fill=GREY_FILL) + '</w:tr>',
-                       [PAGE_W], borders(GREY_LINE, 6), cell_mar=(100, 110)))
+        lines += [(runs(zc, 21, BODY), 21), (runs(lc, 19, LOCAL), 19)]
+    parts.append(box(lines, GREY_LINE, 6, GREY_FILL, before=220, line=276))
 
     # 最後開票日 橘框
     zh, local = T["deadline"]
-    inner = para(runs(zh, 30, ORANGE_LINE, bold=True), after=40, line=264, align="center")
-    inner += para(runs(local, 20, LOCAL), line=252, align="center")
-    parts.append(para("", after=80, line=240))
-    parts.append(table('<w:tr><w:trPr><w:cantSplit/></w:trPr>' + cell(PAGE_W, inner, fill=ORANGE_FILL) + '</w:tr>',
-                       [PAGE_W], borders(ORANGE_LINE, 12), cell_mar=(120, 110)))
-    # Word 規定表格後面一定要有一個段落；縮到 1pt 高，免得只為了它多一頁
-    parts.append('<w:p><w:pPr><w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>'
-                 '<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr></w:p>')
+    parts.append(box([(runs(zh, 30, ORANGE_LINE, bold=True), 30), (runs(local, 20, LOCAL), 20)],
+                     ORANGE_LINE, 12, ORANGE_FILL, before=200, line=300, align="center"))
     return "".join(parts)
 
 def rebuild(src, dst, key):
