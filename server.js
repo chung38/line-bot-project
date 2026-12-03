@@ -6189,8 +6189,7 @@ function twAirportLocalName(key, nat) {
   if (!n) return "";
   if (nat === "th") return n.th;
   if (nat === "vi") return n.vi;
-  // 印尼單程那段整段都是大寫（TERBANG DARI BANDARA …），跟著大寫才不突兀
-  return nat === "id" ? n.en.toUpperCase() : n.en;
+  return n.en;           // 菲律賓、印尼都用英文（新版印尼文已改成一般大小寫，不必再全大寫）
 }
 
 /** 機場／城市寫法 → 通知書要的中文城市（對不到就原樣留著讓後面判斷） */
