@@ -4850,6 +4850,16 @@ proposal 的關鍵是「有好幾個選項要挑」或「如果…就…」這�
 ・行李重量：23KG、7KG
 ・罰款：140元
 
+# 派車、接送訊息
+車牌（RCF5160、ABC-1234）旁邊的名字是來接人的司機，後面的手機號碼是司機電話。
+司機不是工人，絕對不要當成 person。車牌、司機、電話寫進 detail 給人看就好。
+只講人數、沒寫名字的（「三位工人」「2名」）：輸出一筆，person 留空字串，
+company 照填，detail 寫人數，接送時間填 pickup。
+  例：「12/04離境 三位工人　12/4 大成 0100-0130接 RCF5160 吳R 0962022606」
+      → 一筆：company 大成、person ""、出境 2026-12-04、
+        detail「3位工人 01:00-01:30接 RCF5160 吳R 0962022606」、pickup「2026/12/04 01:00-01:30」。
+        吳R 是司機，不是工人。
+
 # 一則訊息可以有多筆
 同一個人多個日期要拆成多筆，各自給 category。
 
@@ -4915,11 +4925,35 @@ const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
  * 模型會出錯，所以這裡逐欄檢查 —— 日期格式不對、分類不在清單裡、
  * 或者連公司帶姓名都空白的，一律丟掉而不是硬存進去。
  */
+/**
+ * 這個「人名」其實是派車的司機。
+ *
+ * 「12/4 大成 0100-0130接 RCF5160 吳R 0962022606」—— 吳R 夾在車牌和手機號碼中間，
+ * 是來接人的司機，被當成要出境的工人記了下來。
+ *
+ * 車牌只認現行的「三個英文＋四個數字」（RCF5160、ABC-1234）：
+ * 兩個英文的會跟班機代碼撞（CI833、VJ1949），「CI833 阮文劉」不能把阮文劉當司機。
+ * 名字後面接手機號碼也算，但同一則要有車牌 —— 有時候小姐會在工人名字後面附他的電話。
+ */
+function looksLikeDriver(person, sourceText) {
+  if (!person || !sourceText) return false;
+  const t = String(sourceText).replace(/\s+/g, " ");
+  const p = person.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const PLATE = "[A-Z]{3}-?\\d{4}";
+  const PHONE = "09\\d{2}-?\\d{3}-?\\d{3}";
+  if (new RegExp(`(司機|駕駛)\\s*[:：]?\\s*${p}`).test(t)) return true;
+  if (new RegExp(`(^|[^A-Z])(${PLATE})\\s*${p}`).test(t)) return true;
+  return new RegExp(`(^|[^A-Z])(${PLATE})`).test(t) && new RegExp(`${p}\\s*(${PHONE})`).test(t);
+}
+
 function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
   if (!item || typeof item !== "object") return null;
 
   const company = String(item.company || "").trim().slice(0, 40);
-  const person = String(item.person || "").trim().slice(0, 40);
+  // 模型把司機當成工人時，改成「只有公司」的一筆：那趟派車還是要記，只是不屬於司機
+  const rawPerson = String(item.person || "").trim().slice(0, 40);
+  const person = looksLikeDriver(rawPerson, sourceText) ? "" : rawPerson;
+  if (rawPerson && !person) console.log(`🚐 「${rawPerson}」是司機不是工人，不記成人名`);
 
   // 公司和姓名都沒有就無法當成「某個人的行程」，也無法去重
   if (!company && !person) return null;
@@ -4977,7 +5011,14 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
 
 /** 去重的鍵：同一個人的同一類事項，新的蓋掉舊的 */
 function scheduleItemKey(item) {
-  return `${item.company}|${item.person}|${item.category}`;
+  /*
+    沒寫人名的（「12/4 大成 三位工人離境」）同一家公司不同天都可能有，
+    鍵要帶日期，不然 12/20 那批會把 12/4 那批蓋掉。
+    有人名的維持原樣：同一個人同一類只留最新一筆，改期才會覆蓋舊的。
+  */
+  return item.person
+    ? `${item.company}|${item.person}|${item.category}`
+    : `${item.company}||${item.category}|${item.startDate}`;
 }
 
 /*
@@ -6353,6 +6394,19 @@ function looksLikeFlightOptions(flights) {
 }
 
 /**
+ * 沒寫名字的派車（「12/4 大成 三位工人 0100-0130接」）記成只有公司的一筆。
+ * 同一家公司、同一天、同方向的工人，通知書上的派車時間就用這筆。
+ */
+function groupPickup(items, rec) {
+  if (!rec?.company) return "";
+  for (const x of items.values()) {
+    if (!x.person && x.pickup && x.company === rec.company &&
+        x.category === rec.category && x.startDate === rec.startDate) return x.pickup;
+  }
+  return "";
+}
+
+/**
  * 這張票上哪一位是這個人的護照名。
  *
  * 一位乘客就是他。好幾位時靠票上印的中文名對（旅行社常寫成「YOESO/SUTHIDA (蘇替菈)」），
@@ -6742,7 +6796,7 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
       留白填的是全形空格不是空字串 —— 空字串會變成
       「本公司將於左右派專車」，連個可以寫字的空隙都沒有。
     */
-    接機時間: (out.pickup || back?.pickup || "").trim() || NOTICE_BLANK,
+    接機時間: (out.pickup || back?.pickup || groupPickup(items, out) || "").trim() || NOTICE_BLANK,
     機票費含接送: formatFare(out.fare || back?.fare) || NOTICE_BLANK,
     // 訊息有寫就用寫的，沒寫才退回預設值
     行李限重: String(out.baggage || back?.baggage || NOTICE_DEFAULT_BAGGAGE),
