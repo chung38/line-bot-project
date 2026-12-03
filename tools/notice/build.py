@@ -30,12 +30,17 @@ def runs(text, sz, color=BODY, bold=False, field_color=None):
         out.append(run(part, sz, field_color if (is_field and field_color) else color, bold))
     return "".join(out)
 
-def para(content, before=0, after=0, line=264, align=None, border_bottom=None, keep_next=False, ind=0):
+def para(content, before=0, after=0, line=340, align=None, border_bottom=None, keep_next=False, ind=0):
+    """
+    行高一律用「固定」（exact）。
+    用倍數的話，行高會跟著字型的行高放大：微軟正黑體在 Word 裡本來就高，
+    同一份檔案在 Word 是兩頁、在手機和這邊是一頁。固定行高跟字型無關，各處排起來一樣。
+    """
     ppr = '<w:pPr>'
     if keep_next: ppr += '<w:keepNext/>'
     if border_bottom: ppr += f'<w:pBdr><w:bottom w:val="single" w:sz="{border_bottom[0]}" w:space="4" w:color="{border_bottom[1]}"/></w:pBdr>'
     ppr += '<w:snapToGrid w:val="0"/>'
-    ppr += f'<w:spacing w:before="{before}" w:after="{after}" w:line="{line}" w:lineRule="auto"/>'
+    ppr += f'<w:spacing w:before="{before}" w:after="{after}" w:line="{line}" w:lineRule="exact"/>'
     if ind: ppr += f'<w:ind w:left="{ind}"/>'
     if align: ppr += f'<w:jc w:val="{align}"/>'
     ppr += '</w:pPr>'
@@ -67,7 +72,7 @@ def br(sz):
     return (f'<w:r><w:rPr><w:rFonts w:ascii="{LATIN_FONT}" w:hAnsi="{LATIN_FONT}" w:eastAsia="{ZH_FONT}" w:cs="{THAI_FONT}"/>'
             f'<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/></w:rPr><w:br/></w:r>')
 
-def box(lines, color, sz, fill, before=0, line=288, align=None):
+def box(lines, color, sz, fill, before=0, line=320, align=None):
     """
     一個框＝一個段落：框線、底色都掛在段落上，行與行用換行分開。
 
@@ -79,7 +84,7 @@ def box(lines, color, sz, fill, before=0, line=288, align=None):
     bdr = "".join(f'<w:{side} w:val="single" w:sz="{sz}" w:space="{BOX_SPACE_PT}" w:color="{color}"/>'
                   for side in ("top", "left", "bottom", "right"))
     ppr = (f'<w:pPr><w:keepLines/><w:pBdr>{bdr}</w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>'
-           f'<w:snapToGrid w:val="0"/><w:spacing w:before="{before}" w:after="0" w:line="{line}" w:lineRule="auto"/>'
+           f'<w:snapToGrid w:val="0"/><w:spacing w:before="{before}" w:after="0" w:line="{line}" w:lineRule="exact"/>'
            f'<w:ind w:left="{BOX_IND}" w:right="{BOX_IND}"/>' + (f'<w:jc w:val="{align}"/>' if align else "") + '</w:pPr>')
     body = ""
     for i, (xml, size) in enumerate(lines):
@@ -93,20 +98,21 @@ def build_body(key):
 
     # 此致
     parts.append(para(run("此致 ", 30, BODY, True) + runs("{{公司名}}", 30, BODY, True),
-                      after=160, border_bottom=(12, GREEN)))
+                      line=440, after=120, border_bottom=(12, GREEN)))
 
     # 摘要（綠框）：標籤用全形空白補到四個字寬，各列的值就會對齊（中文每個字一樣寬，不靠定位點）
     rows = []
     for label, value in summary_rows(key):
         rows.append((run(label.ljust(4, "　") + "　", 22, GREEN, True) + runs(value, 24, BODY), 24))
-    parts.append(box(rows, GREEN, 12, MINT, line=340))
+    parts.append(box(rows, GREEN, 12, MINT, line=400))
 
     # 段落
     for title, k in SECTIONS[kind]:
         zh, local = T[k]
-        parts.append(para(run(title, 26, GREEN, True), before=170, after=50, keep_next=True))
-        parts.append(para(runs(zh, 24, BODY, field_color=ACCENT), after=60, line=266))
-        parts.append(para(runs(local, 19, LOCAL), after=40, line=252))
+        parts.append(para(run(title, 26, GREEN, True), before=150, after=40, line=360, keep_next=True))
+        parts.append(para(runs(zh, 24, BODY, field_color=ACCENT), after=40, line=350))
+        # 泰文的聲調符號疊在母音上面，固定行高太小會被切掉頂端
+        parts.append(para(runs(local, 19, LOCAL), after=30, line=290 if nat == "th" else 270))
 
     # 行李（＋車行電話）灰框
     zh, local = T["bag"]
@@ -114,12 +120,12 @@ def build_body(key):
     if "contact" in T:
         zc, lc = T["contact"]
         lines += [(runs(zc, 21, BODY), 21), (runs(lc, 19, LOCAL), 19)]
-    parts.append(box(lines, GREY_LINE, 6, GREY_FILL, before=220, line=276))
+    parts.append(box(lines, GREY_LINE, 6, GREY_FILL, before=180, line=310))
 
     # 最後開票日 橘框
     zh, local = T["deadline"]
     parts.append(box([(runs(zh, 30, ORANGE_LINE, bold=True), 30), (runs(local, 20, LOCAL), 20)],
-                     ORANGE_LINE, 12, ORANGE_FILL, before=200, line=300, align="center"))
+                     ORANGE_LINE, 12, ORANGE_FILL, before=160, line=420, align="center"))
     return "".join(parts)
 
 def rebuild(src, dst, key):

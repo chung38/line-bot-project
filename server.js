@@ -5224,7 +5224,11 @@ const NOTICE_BASE_URL = String(process.env.NOTICE_BASE_URL || "").replace(/\/+$/
   像「機票費(含接送) NT$」那格剛好在段落最後，渲染器不會替行尾空白畫底線，
   印出來就是一片空，根本看不出那裡要填東西。
 */
-const NOTICE_BLANK = "＿".repeat(6);
+/*
+  手寫底線。用半形底線：全形「＿」在微軟正黑體裡每個字之間有空隙，
+  Word 上會變成「_ _ _ _ _ _」斷斷續續的；半形的會連成一條線。
+*/
+const NOTICE_BLANK = "_".repeat(10);
 
 /** 這一格算不算有填？留白用的底線和空白都不算 */
 function isFilledField(v) {
