@@ -4735,7 +4735,7 @@ function buildScheduleExtractPrompt(todayYMD) {
 
 # 輸出格式
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":"","baggage":"","status":"confirmed"}]}
+{"items":[{"company":"","person":"","category":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","dateText":"","detail":"","destination":"","twAirport":"","flightNo":"","depTime":"","arrTime":"","fare":"","pickup":"","baggage":"","status":"confirmed"}]}
 
 沒有任何可抽出的行程時輸出 {"items":[]}。
 
@@ -4755,10 +4755,14 @@ detail    事項描述，30 個字以內。
           航班一定要寫出「班機號 + 起降時間」，例如「CI791 0815-1035」。
           班機號和時間就在原訊息裡，不要省略 —— 這是實際要用到的資訊。
 
-以下六欄只有航班（出境／入境／班機）才要填，其他類型一律留空字串。
-這六欄是要印在正式通知書上的，訊息裡沒寫就留空，絕對不要自己猜或補。
+以下七欄只有航班（出境／入境／班機）才要填，其他類型一律留空字串。
+這七欄是要印在正式通知書上的，訊息裡沒寫就留空，絕對不要自己猜或補。
 destination 目的地城市，用中文，例如 曼谷、河內、胡志明、馬尼拉、泗水。
             訊息只寫國家（「回越南」）而沒寫城市時留空。
+twAirport   台灣這端的機場，用中文：桃園、松山、台中、高雄、台南、花蓮。
+            出境寫從哪裡起飛，入境寫降落在哪裡。
+            「桃園-河內」→ 桃園；「高雄飛曼谷」→ 高雄；TPE → 桃園、KHH → 高雄、RMQ → 台中。
+            訊息沒寫機場就留空 —— 不要因為桃園最常見就填桃園，通知書會印錯。
 flightNo    班機代碼，例如 CI831、BR397、CX489/CX629（接駁兩段就照原樣寫）。
 depTime     起飛時間，一律 HH:MM，例如 0915 要寫成 09:15。
 arrTime     抵達時間，一律 HH:MM。只有一個時間時填 depTime、arrTime 留空。
@@ -4937,6 +4941,8 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     dateText: String(item.dateText || "").trim().slice(0, 40) || formatDisplayDate(startDate),
     detail: String(item.detail || "").trim().slice(0, 80),
     destination: isFlight ? String(item.destination || "").trim().slice(0, 20) : "",
+    // 統一成「桃園／高雄…」；模型回 TPE、Taipei、桃園機場都收，對不到就空著
+    twAirport: isFlight ? canonicalTwAirport(item.twAirport) : "",
     flightNo: isFlight ? String(item.flightNo || "").trim().toUpperCase().slice(0, 24) : "",
     depTime: isFlight ? hhmm(item.depTime) : "",
     arrTime: isFlight ? hhmm(item.arrTime) : "",
@@ -6081,6 +6087,52 @@ function isTaiwanAirport(name) {
   return Boolean(s) && TW_AIRPORTS.some(a => placeMatches(s, a));
 }
 
+/*
+ * 台灣這端是哪個機場 —— 通知書上「由○○起飛」要印的。
+ *
+ * 原本範本寫死「由桃園起飛」，從高雄、台中出發的人通知書就是錯的。
+ * 現在從機票的起降地或訊息裡的「高雄-河內」讀，讀不到就留白讓人手寫，
+ * 不會因為桃園最常見就自己填上去。
+ *
+ * 「台北」直接當桃園：飛東南亞的國際線都在桃園，松山只有日韓中幾條線，
+ * 機票上寫 Taipei 的（例如越捷的行程單）其實就是桃園 T1／T2。
+ * 松山要排在台北前面比對，「Taipei Songshan」才不會被當成桃園。
+ */
+const TW_AIRPORT_ALIASES = [
+  ["松山", ["songshan", "tsa", "松山", "tung son", "ซงซาน"]],
+  ["桃園", ["taoyuan", "tao yuan", "dao yuan", "tpe", "桃園", "dao vien", "เถาหยวน", "taipei", "台北", "臺北", "dai bac", "ไทเป"]],
+  ["台中", ["taichung", "rmq", "台中", "臺中", "dai trung", "ไถจง", "ไทจง"]],
+  ["高雄", ["kaohsiung", "khh", "高雄", "cao hung", "เกาสง"]],
+  ["台南", ["tainan", "tnn", "台南", "臺南", "dai nam", "ไถหนาน"]],
+  ["花蓮", ["hualien", "hun", "花蓮", "hoa lien", "ฮัวเหลียน"]]
+];
+function canonicalTwAirport(name) {
+  const s = foldPlace(name);
+  if (!s) return "";
+  for (const [key, aliases] of TW_AIRPORT_ALIASES) {
+    if (aliases.some(a => placeMatches(s, a))) return key;
+  }
+  return "";
+}
+
+/** 通知書外文段落要印的機場名：泰文、越南文各用當地寫法，菲律賓、印尼用英文 */
+const TW_AIRPORT_NAMES = {
+  桃園: { th: "เถาหยวน", vi: "Đào Viên", en: "Taoyuan" },
+  松山: { th: "ซงซาน", vi: "Tùng Sơn", en: "Songshan" },
+  台中: { th: "ไถจง", vi: "Đài Trung", en: "Taichung" },
+  高雄: { th: "เกาสง", vi: "Cao Hùng", en: "Kaohsiung" },
+  台南: { th: "ไถหนาน", vi: "Đài Nam", en: "Tainan" },
+  花蓮: { th: "ฮัวเหลียน", vi: "Hoa Liên", en: "Hualien" }
+};
+function twAirportLocalName(key, nat) {
+  const n = TW_AIRPORT_NAMES[key];
+  if (!n) return "";
+  if (nat === "th") return n.th;
+  if (nat === "vi") return n.vi;
+  // 印尼單程那段整段都是大寫（TERBANG DARI BANDARA …），跟著大寫才不突兀
+  return nat === "id" ? n.en.toUpperCase() : n.en;
+}
+
 /** 機場／城市寫法 → 通知書要的中文城市（對不到就原樣留著讓後面判斷） */
 const AIRPORT_CITY = {
   "ha noi": "河內", hanoi: "河內", han: "河內", noi: "河內", "noi bai": "河內",
@@ -6388,18 +6440,19 @@ function ticketToScheduleItems(ticket, company, person, todayYMD, sourceText, me
   const out = [];
   ticket.flights.forEach((f, i) => {
     const fromTW = isTaiwanAirport(f.from), toTW = isTaiwanAirport(f.to);
-    let category, destination;
-    if (fromTW && !toTW)      { category = "出境"; destination = airportToCity(f.to); }
-    else if (!fromTW && toTW) { category = "入境"; destination = airportToCity(f.from); }
+    let category, destination, twAirport;
+    if (fromTW && !toTW)      { category = "出境"; destination = airportToCity(f.to); twAirport = canonicalTwAirport(f.from); }
+    else if (!fromTW && toTW) { category = "入境"; destination = airportToCity(f.from); twAirport = canonicalTwAirport(f.to); }
     else                      { category = i === 0 ? "出境" : "入境";
-                                destination = airportToCity(f.to) || airportToCity(f.from); }
+                                destination = airportToCity(f.to) || airportToCity(f.from);
+                                twAirport = canonicalTwAirport(f.from) || canonicalTwAirport(f.to); }
 
     const item = normalizeScheduleItem({
       company, person, category,
       startDate: f.date, endDate: f.date,
       dateText: formatDisplayDate(f.date),
       detail: `${f.flightNo} ${[f.depTime, f.arrTime].filter(Boolean).join("-")}`.trim(),
-      destination, flightNo: f.flightNo, depTime: f.depTime, arrTime: f.arrTime,
+      destination, twAirport, flightNo: f.flightNo, depTime: f.depTime, arrTime: f.arrTime,
       fare: "", pickup: "", baggage: ticket.baggage || ""
     }, todayYMD, sourceText, messageId);
     if (item) out.push(item);
@@ -6449,7 +6502,7 @@ function mergeTicketIntoPerson(items, { ticket, company, person, todayYMD, sourc
     const fill = f => { if (!String(next[f] || "").trim() && leg[f]) next[f] = leg[f]; };
     fill("destination");
     if (cur.startDate === leg.startDate) {
-      ["flightNo", "depTime", "arrTime", "baggage"].forEach(fill);
+      ["flightNo", "depTime", "arrTime", "twAirport", "baggage"].forEach(fill);
       // 彙整顯示的是 detail，補了班機號就一起寫進去，週五那份才看得到是哪一班
       if (!cur.flightNo && next.flightNo && !String(next.detail || "").includes(next.flightNo)) {
         next.detail = `${next.detail || ""} ${leg.detail}`.trim().slice(0, 80);
@@ -6590,6 +6643,12 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
     班機起飛時間: out.depTime || "",
     班機抵達時間: out.arrTime || "",
     目的地: dest.city,
+    /*
+      出發機場：從機票或訊息讀到的台灣端機場。讀不到就留白讓人手寫 ——
+      原本範本寫死「由桃園起飛」，從高雄、台中出發的人就印錯了。
+    */
+    出發機場: out.twAirport || NOTICE_BLANK,
+    出發機場原文: twAirportLocalName(out.twAirport, dest.nat) || NOTICE_BLANK,
     目的地原文: dest.local || dest.en,
     /*
       這兩欄訊息裡有就用，沒有就留白讓人印出來手寫。
@@ -6623,8 +6682,10 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
 
   // 留白的那兩欄是講好的，不算缺漏；其餘空的要提醒
   const optional = new Set(["接機時間", "機票費含接送"]);
+  // 出發機場原文是跟著出發機場算出來的，缺了只要講一次
+  const derived = new Set(["出發機場原文"]);
   const missing = Object.entries(fields)
-    .filter(([k, v]) => !isFilledField(v) && !optional.has(k))
+    .filter(([k, v]) => !isFilledField(v) && !optional.has(k) && !derived.has(k))
     .map(([k]) => k);
 
   return { fields, kind, nat: dest.nat, company: company.item, out, back, missing };
@@ -6809,7 +6870,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
       這裡有人指名道姓了，再加上英文名可以比對，就分得出是哪一張。
     */
     const mine = [...st.items.values()].filter(x => x.person === name && FLIGHT_CATEGORIES.has(x.category));
-    if (mine.some(x => !x.destination || !x.flightNo || !x.depTime)) {
+    if (mine.some(x => !x.destination || !x.flightNo || !x.depTime || !x.twAirport)) {
       const pend = await loadPendingTickets(gid).catch(() => null);
       const dates = new Set(mine.map(x => x.startDate));
       const want = flatPassport(englishName);
@@ -6897,7 +6958,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     `${name}　${englishName}`,
     "",
     `出境 ${f.班機日期民國}　${f.班機代碼}`,
-    `　　 ${[f.班機起飛時間, f.班機抵達時間].filter(Boolean).join("-") || "（無時間）"} → ${f.目的地}`
+    `　　 ${isFilledField(f.出發機場) ? f.出發機場 + " " : ""}${[f.班機起飛時間, f.班機抵達時間].filter(Boolean).join("-") || "（無時間）"} → ${f.目的地}`
   ];
   if (r.kind === "round") {
     lines.push(
