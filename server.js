@@ -3756,7 +3756,7 @@ adminRouter.put("/groups/:gid/schedule-mode", async (req, res) => {
     }
     getScheduleState(gid).mode = mode;
     await persistSchedule(gid);
-    await addAdminLog("SET_SCHEDULE_MODE", `群組 ${gid} 行程彙整設為 ${mode}`, req.auth.user, { gid, mode });
+    await addAdminLog("SET_SCHEDULE_MODE", `群組 ${gid} 資料彙整設為 ${mode}`, req.auth.user, { gid, mode });
     res.json({ success: true, mode, active: isScheduleGroup(gid) });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
@@ -5437,7 +5437,7 @@ function buildWeeklyDigest(items, todayYMD, soonDays) {
     (daysBetween(todayYMD, it.startDate) <= soonDays ? soon : later).push(it);
   }
 
-  const out = [`📋 行程彙整　共 ${list.length} 筆`];
+  const out = [`📋 資料彙整　共 ${list.length} 筆`];
 
   if (soon.length) {
     out.push("", `⚠️ ${soonDays} 天內`);

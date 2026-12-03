@@ -257,7 +257,7 @@ function renderGroups() {
         -->
         ${item.scheduleActive ? `
         <div class="group-row">
-          <span class="label">行程彙整</span>
+          <span class="label">資料彙整</span>
           <div>
             <span class="tag">記錄 ${item.scheduleCount} 筆</span>
             ${item.scheduleCount
