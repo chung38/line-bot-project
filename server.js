@@ -4785,8 +4785,13 @@ status 只能是這三個其中之一：
   ・有「如果／假如／若／想搭／想改／要不要／可以選／建議／考慮」
   ・在講價差而不是在講安排：「要補機票差額 2300 元」「補差額大約 2500 元」
   ・在徵詢意見：「看工人有沒有問題／有沒有意見」「問一下他要不要」
+  ・同一趟列出好幾家航空、各報一個價，讓工人挑：「CI-中華航空 16100元／TG-泰國航空 12500元」
+  ・結尾是「請確認／請選擇／選哪一班」
   例：「如果黃文中想搭一般航空的早班機出境，1/8 BR397 0915-1135 桃園-河內
       要補機票差額2300元」→ proposal。
+  例：「蘇替菈+替達拉 12/04 單程離境 CI-中華航空 16100元/1位 開票期限:12/2
+      TG-泰國航空 12500元/1位 開票期限:12/3 請確認」→ proposal。
+      兩家航空二選一，還沒選，出境和開票期限都不要記。
 
 "planned"   這天確實要辦這件事，但還沒訂好、還沒開票。
   ・「預計訂班機／待訂／還沒訂／還沒開票／未開票／等開票／暫定」
@@ -6187,12 +6192,19 @@ async function downloadLineImage(messageId) {
   });
 }
 
-const TICKET_PROMPT = `你在看一張機票行程單（電子機票、訂位確認、登機證都算）的截圖。
+const TICKET_PROMPT = `你在看一張機票相關的截圖：可能是行程單（電子機票、訂位確認、登機證），也可能是旅行社列出幾個航班讓人選的報價表。
 
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"isTicket":true,"passenger":"","baggage":"","hold":false,"holdDeadline":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
+{"isTicket":true,"kind":"ticket","passengers":[{"en":"","zh":""}],"baggage":"","hold":false,"holdDeadline":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
 
-不是機票（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"passenger":"","baggage":"","hold":false,"holdDeadline":"","flights":[]}。
+跟機票、航班都無關（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"kind":"","passengers":[],"baggage":"","hold":false,"holdDeadline":"","flights":[]}。
+
+kind       "ticket"  ＝ 已經訂好的行程。去程＋回程、或轉機的好幾段，都是同一趟行程的不同段。
+                       還沒付款（HOLD）的訂位也算 ticket。
+           "options" ＝ 列出幾個航班讓人挑一個：同一天、同方向有好幾班；
+                       不同航空公司各報一個價（「中華 16100／泰航 12500」）；
+                       寫著方案一／方案二、Option A／B、「請確認」「請選擇」。
+           判斷不了就看方向：從台灣飛出去的有兩班以上，一定是 options（人不會同一趟出境兩次）。
 
 baggage    托運行李限重的公斤數，只要數字，例如 20。
            圖上常寫成 Baggage 20kg、Hành lý 20kg、托運 20KG。
@@ -6208,9 +6220,10 @@ holdDeadline  hold 是 true 時，圖上寫的付款期限（過了沒付款就�
            付款期限一定在第一段班機之前，通常離訂位日期（Booking Date）只有一兩天，
            拿這兩點判斷日和月哪個是哪個。hold 是 false 或圖上沒寫，就留空字串。
 
-passenger  旅客的護照英文姓名，照圖上原樣，例如 NGUYEN, VAN LUU 或 BUI, THI HONG。
-           只有這個欄位要英文，看不到就留空字串。
-flights    每一段航程一筆，照圖上由上到下的順序。
+passengers 每位旅客一筆，有幾位就輸出幾筆，不要把好幾個名字擠在同一筆。
+  en       護照英文姓名，照圖上原樣，例如 NGUYEN, VAN LUU、BUI, THI HONG、YOESO/SUTHIDA。
+  zh       圖上如果在英文名旁邊寫了中文名（例如「YOESO/SUTHIDA (蘇替菈)」），填那個中文名；沒寫就留空字串。
+flights    每一段航程一筆，照圖上由上到下的順序。kind 是 options 時，每個選項各一筆。
   date     出發日期，換成 YYYY-MM-DD。圖上寫 Dec 31, 2026 就是 2026-12-31。
   flightNo 班機代碼，例如 VJ1935、BR397、CI703。
   depTime  起飛時間，24 小時制 HH:MM。
@@ -6290,14 +6303,73 @@ function normalizeTicket(raw) {
     .sort((a, b) => a.date.localeCompare(b.date));
   if (!flights.length) return null;
   const hold = raw.hold === true;
+
+  // 舊格式（一個 passenger 字串）也收，模型偶爾不照新格式回
+  const passengers = (Array.isArray(raw.passengers) ? raw.passengers
+                      : raw.passenger ? [{ en: raw.passenger, zh: "" }] : [])
+    .map(p => ({
+      en: String(p?.en || "").trim().slice(0, 60),
+      zh: String(p?.zh || "").normalize("NFKC").replace(/\s+/g, "").slice(0, 12)
+    }))
+    .filter(p => p.en)
+    .slice(0, 9);
+
   return {
-    passenger: String(raw.passenger || "").trim().slice(0, 60),
+    // 只有一位乘客時才填。好幾位黏成一串存成某人的護照名，通知書就印錯了
+    passenger: passengers.length === 1 ? passengers[0].en : "",
+    passengers,
+    kind: raw.kind === "options" || looksLikeFlightOptions(flights) ? "options" : "ticket",
     baggage: String(raw.baggage || "").replace(/[^\d]/g, "").slice(0, 3),
     hold,
     // 只有沒付款的票才有付款期限；Firestore 不收 undefined，沒有就存 null
     holdDeadline: hold ? normalizeHoldDeadline(raw.holdDeadline, flights[0].date, taipeiYMD()) : null,
     flights
   };
+}
+
+/**
+ * 這張圖是不是「幾個航班讓人挑」，而不是已經訂好的行程。
+ *
+ * 不全靠模型判斷，再用方向檢查一次：一趟行程從台灣飛出去只會有一班
+ * （轉機的第二段是從轉機地起飛，不算），飛回台灣也只會有一班。
+ * 有兩班以上都從台灣起飛 —— 例如 12/4 的 CI833 和 TG633 都是台北飛曼谷 ——
+ * 那就是選項。原本會被當成「出境＋入境」兩段，後面那班還把前面那班蓋掉。
+ */
+function looksLikeFlightOptions(flights) {
+  const out = flights.filter(f => isTaiwanAirport(f.from) && !isTaiwanAirport(f.to)).length;
+  const back = flights.filter(f => !isTaiwanAirport(f.from) && isTaiwanAirport(f.to)).length;
+  return out > 1 || back > 1;
+}
+
+/**
+ * 這張票上哪一位是這個人的護照名。
+ *
+ * 一位乘客就是他。好幾位時靠票上印的中文名對（旅行社常寫成「YOESO/SUTHIDA (蘇替菈)」），
+ * 對不到就回空字串 —— 寧可讓人自己打英文名，也不要猜錯印在通知書上。
+ */
+function passportFor(ticket, person) {
+  const ps = ticket?.passengers?.length ? ticket.passengers
+           : ticket?.passenger ? [{ en: ticket.passenger, zh: "" }] : [];
+  if (ps.length === 1) return ps[0].en;
+  const key = String(person || "").normalize("NFKC").replace(/\s+/g, "");
+  return (key && ps.find(p => p.zh && p.zh === key)?.en) || "";
+}
+
+/**
+ * 票上每位乘客都印了中文名、而且沒有一個是這個人 → 一定不是他的票。
+ * 沒印中文名的票判斷不了，就不擋（交給日期、護照名那幾關）。
+ */
+function ticketExcludes(ticket, person) {
+  const ps = ticket?.passengers || [];
+  const key = String(person || "").normalize("NFKC").replace(/\s+/g, "");
+  return ps.length > 0 && ps.every(p => p.zh) && !ps.some(p => p.zh === key);
+}
+
+/** 給人看的乘客清單：「YOESO/SUTHIDA、DUANGCHANG/THIDARAT」 */
+function passengersText(ticket) {
+  const ps = ticket?.passengers?.length ? ticket.passengers.map(p => p.en)
+           : ticket?.passenger ? [ticket.passenger] : [];
+  return ps.join("、");
 }
 
 /**
@@ -6414,7 +6486,9 @@ async function loadPendingTickets(gid) {
   const now = Date.now();
   const d = doc.exists ? doc.data() : {};
   return {
-    tickets: (d.tickets || []).filter(t => now - t.at < TICKET_PAIR_WINDOW_MS),
+    // 選項不是機票：部署前存進來的舊資料也一併擋掉
+    tickets: (d.tickets || []).filter(t => now - t.at < TICKET_PAIR_WINDOW_MS &&
+      t.kind !== "options" && !looksLikeFlightOptions(t.flights || [])),
     captions: (d.captions || []).filter(c => now - c.at < TICKET_PAIR_WINDOW_MS),
     count: d.countDay === taipeiYMD(new Date()) ? (d.count || 0) : 0
   };
@@ -6545,12 +6619,12 @@ async function passportConflicts(gid, person, passenger) {
  */
 async function settleMergedTicket(gid, { ticket, person, company }) {
   await persistSchedule(gid);
-  await rememberWorker(gid, person, { englishName: ticket.passenger || "", company });
+  await rememberWorker(gid, person, { englishName: passportFor(ticket, person), company });
   const pend = await loadPendingTickets(gid);
   const sig = JSON.stringify(ticket.flights);
   const i = pend.tickets.findIndex(t => JSON.stringify(t.flights) === sig);
   if (i >= 0) {
-    pend.tickets.splice(i, 1);
+    claimTicket(pend.tickets, i, person);
     await savePendingTickets(gid, pend);
   }
 }
@@ -6572,12 +6646,13 @@ async function attachTicketToRecentRecord(gid, ticket, messageId) {
   if (people.length !== 1) return null;
 
   const person = people[0];
-  if (await passportConflicts(gid, person, ticket.passenger)) return null;
+  if (ticketExcludes(ticket, person) || (ticket.claimed || []).includes(person)) return null;
+  if (await passportConflicts(gid, person, passportFor(ticket, person))) return null;
   const company = recent.find(x => x.company)?.company
     || [...st.items.values()].find(x => x.person === person && x.company)?.company || "";
   const n = mergeTicketIntoPerson(st.items, {
     ticket, company, person, todayYMD: taipeiYMD(),
-    sourceText: `${company}${person}　機票圖：${ticket.passenger || "（無英文名）"}`, messageId
+    sourceText: `${company}${person}　機票圖：${passengersText(ticket) || "（無英文名）"}`, messageId
   });
   if (n === null) return null;
   await settleMergedTicket(gid, { ticket, person, company });
@@ -6851,13 +6926,13 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
         rememberedCompany || "";
       if (!company) {
         return replyText(replyToken,
-          `有一張還沒對到人的機票${waiting.passenger ? `（${waiting.passenger}）` : ""}。\n` +
+          `有一張還沒對到人的機票${passengersText(waiting) ? `（${passengersText(waiting)}）` : ""}。\n` +
           `請補上公司，例如：\n　!通知書 ○○${name}\n` +
           `（或照原本的方式，先打一則「○○${name}離境班機」）`);
       }
       const paired = await tryPairTicket(gid, { caption: { company, person: name }, messageId: null });
       if (paired) {
-        if (!englishName && waiting.passenger) englishName = waiting.passenger.toUpperCase();
+        if (!englishName && passportFor(waiting, name)) englishName = passportFor(waiting, name).toUpperCase();
         console.log(`🎫 !通知書 就地配對：${gid} ${company}-${name}`);
       }
     }
@@ -6876,17 +6951,18 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
       const want = flatPassport(englishName);
       const cands = (pend?.tickets || []).filter(t =>
         t.flights?.some(f => dates.has(f.date)) &&
-        (!want || !t.passenger || flatPassport(t.passenger) === want));
+        !ticketExcludes(t, name) && !(t.claimed || []).includes(name) &&
+        (!want || !(t.passengers || []).length || t.passengers.some(p => flatPassport(p.en) === want)));
       if (cands.length === 1) {
         const ticket = cands[0];
         const company = mine.find(x => x.company)?.company || typedCompany || rememberedCompany || "";
         const n = mergeTicketIntoPerson(st.items, {
           ticket, company, person: name, todayYMD: taipeiYMD(),
-          sourceText: `${company}${name}　機票圖：${ticket.passenger || "（無英文名）"}`, messageId: null
+          sourceText: `${company}${name}　機票圖：${passengersText(ticket) || "（無英文名）"}`, messageId: null
         });
         if (n !== null) {
           await settleMergedTicket(gid, { ticket, person: name, company });
-          if (!englishName && ticket.passenger) englishName = ticket.passenger.toUpperCase();
+          if (!englishName && passportFor(ticket, name)) englishName = passportFor(ticket, name).toUpperCase();
           console.log(`🎫 !通知書 補上機票資料：${gid} ${company}-${name} ${n} 筆`);
         }
       }
@@ -6993,7 +7069,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
  */
 async function commitTicket(gid, ticket, caption, messageId) {
   const todayYMD = taipeiYMD(new Date());
-  const src = `${caption.company}${caption.person}　機票圖：${ticket.passenger || "（無英文名）"}`;
+  const src = `${caption.company}${caption.person}　機票圖：${passengersText(ticket) || "（無英文名）"}`;
   const items = ticketToScheduleItems(ticket, caption.company, caption.person, todayYMD, src, messageId);
   if (!items.length) return null;
 
@@ -7008,7 +7084,7 @@ async function commitTicket(gid, ticket, caption, messageId) {
     下次又要重問一次 —— 可是人早就講過了。這份是永久的。
   */
   await rememberWorker(gid, caption.person, {
-    englishName: ticket.passenger || "",
+    englishName: passportFor(ticket, caption.person),
     company: caption.company || ""
   });
   console.log(`🎫 機票配對成功：${gid} ${caption.company}-${caption.person} ${items.length} 筆`);
@@ -7016,6 +7092,20 @@ async function commitTicket(gid, ticket, caption, messageId) {
 }
 
 /** 有新的票或新的說明進來時，試著跟另一半配對 */
+/**
+ * 一張票配給了某人之後，還要不要留著。
+ *
+ * 一個人的票配完就清掉。好幾位乘客的團票（兩個工人訂在同一張）要留著，
+ * 等其他人的說明進來再配 —— 不然第一個人配走之後，第二個人就配不到了。
+ * 已經配過的人記在 claimed，同一個人不會配兩次。
+ */
+function claimTicket(tickets, idx, person) {
+  const t = tickets[idx];
+  const claimed = [...new Set([...(t.claimed || []), person].filter(Boolean))];
+  if ((t.passengers || []).length > claimed.length) tickets[idx] = { ...t, claimed };
+  else tickets.splice(idx, 1);
+}
+
 async function tryPairTicket(gid, { ticket, caption, messageId, bumpCount = false }) {
   const st = await loadPendingTickets(gid);
   let done = null;
@@ -7023,19 +7113,27 @@ async function tryPairTicket(gid, { ticket, caption, messageId, bumpCount = fals
   if (bumpCount) st.count += 1;
 
   if (ticket) {
-    const idx = st.captions.findIndex(c => !c.used);
+    const idx = st.captions.findIndex(c => !c.used && !ticketExcludes(ticket, c.person));
     if (idx >= 0) {
       done = await commitTicket(gid, ticket, st.captions[idx], messageId);
-      if (done) st.captions.splice(idx, 1);
+      if (done) {
+        const person = st.captions[idx].person;
+        st.captions.splice(idx, 1);
+        // 團票：其他乘客還沒配，票留著等他們的說明
+        if ((ticket.passengers || []).length > 1) {
+          st.tickets.push({ ...ticket, claimed: [person], at: Date.now() });
+        }
+      }
     }
     if (!done) st.tickets.push({ ...ticket, at: Date.now() });
   }
 
   if (caption) {
-    const idx = st.tickets.findIndex(t => !t.used);
+    const idx = st.tickets.findIndex(t => !t.used && !(t.claimed || []).includes(caption.person) &&
+      !ticketExcludes(t, caption.person));
     if (idx >= 0) {
       done = await commitTicket(gid, st.tickets[idx], caption, messageId);
-      if (done) st.tickets.splice(idx, 1);
+      if (done) claimTicket(st.tickets, idx, caption.person);
     }
     if (!done) st.captions.push({ ...caption, at: Date.now() });
   }
@@ -7071,10 +7169,19 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     存檔會用舊的那份把說明整個洗掉 —— 然後就找不到人可以配對，
     明明圖和說明都送了，機器人卻只回「讀到機票」。
   */
-  const done = await tryPairTicket(gid, { ticket: out.ok ? out.ticket : null, messageId, bumpCount: true });
+  /*
+    航班選項（報價表、比價）不是機票：工人還沒選，不能存起來等配對。
+    原本會被當成待配對的票，下一則「○○蘇替菈離境班機」一來，
+    兩個選項就被記成這個人的「出境＋入境」—— 他根本還沒決定搭哪班。
+    額度照算（辨識已經花了），但票不進待配對。
+  */
+  const isOptions = out.ok && out.ticket?.kind === "options";
+  const done = await tryPairTicket(gid, {
+    ticket: out.ok && !isOptions ? out.ticket : null, messageId, bumpCount: true
+  });
 
   // 沒有等著的說明可配：看看是不是剛剛才打過說明的那個人（先打字、後貼圖）
-  if (!done && out.ok && out.ticket) {
+  if (!done && out.ok && out.ticket && !isOptions) {
     await attachTicketToRecentRecord(gid, out.ticket, messageId)
       .catch(e => console.error("機票補進行程失敗:", gid, e.message));
   }
@@ -7094,13 +7201,21 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     那是最可能出錯、而且只有人能發現錯的東西。
   */
   const t = out.ticket;
+  if (isOptions) {
+    // 列出讀到的選項，讓人核對有沒有讀錯；但講清楚沒記，免得以為已經訂好了
+    const opts = t.flights.map(f =>
+      `・${formatDisplayDate(f.date)}　${f.flightNo}　${[f.depTime, f.arrTime].filter(Boolean).join("-")}`.trimEnd());
+    return replyText(replyToken,
+      [`📋 這是航班選項，還沒選定，先不記錄`, ...opts,
+       `選好、開票之後再貼機票或打班機訊息就會記。`].join("\n"));
+  }
   const legs = t.flights.map(f =>
     `${formatDisplayDate(f.date)}　${f.flightNo}` +
     `${[f.depTime, f.arrTime].filter(Boolean).join("-") ? "　" + [f.depTime, f.arrTime].filter(Boolean).join("-") : ""}` +
     `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}`);
   // 只回讀到什麼就好。小姐本來就會接著打公司和姓名，不用每張票都提醒一次。
   return replyText(replyToken,
-    [`🎫 讀到機票${t.passenger ? `　${t.passenger}` : ""}`, ...legs,
+    [`🎫 讀到機票${passengersText(t) ? `　${passengersText(t)}` : ""}`, ...legs,
      ...(t.hold
        ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書", ...holdDeadlineLines(t.holdDeadline)]
        : [])].join("\n"));
@@ -7150,12 +7265,14 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
       const pend = await loadPendingTickets(gid);
       const ticket = pend.tickets.length === 1 ? pend.tickets[0] : null;
       const person = rec.people[0];
-      if (ticket && !(await passportConflicts(gid, person, ticket.passenger))) {
+      if (ticket && ticket.kind !== "options" && !ticketExcludes(ticket, person) &&
+          !(ticket.claimed || []).includes(person) &&
+          !(await passportConflicts(gid, person, passportFor(ticket, person)))) {
         const st = await getScheduleState(gid);
         const company = [...st.items.values()].find(x => x.person === person && x.company)?.company || "";
         const n = mergeTicketIntoPerson(st.items, {
           ticket, company, person, todayYMD: taipeiYMD(),
-          sourceText: `${company}${person}　機票圖：${ticket.passenger || "（無英文名）"}`, messageId
+          sourceText: `${company}${person}　機票圖：${passengersText(ticket) || "（無英文名）"}`, messageId
         });
         if (n !== null) {
           await settleMergedTicket(gid, { ticket, person, company });
