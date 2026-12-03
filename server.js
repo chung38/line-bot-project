@@ -5960,18 +5960,28 @@ async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
  * 中文名和英文名由人打（護照英文名不可能從群組訊息裡抽出來），
  * 其餘欄位都從已記錄的行程撈。只回一個有效期連結，不發檔案也不發圖片：
  *   ・LINE 本來就不能傳檔案
- *   ・轉圖片要在伺服器裝 LibreOffice，而且泰文範本用的是 THAI6/THAI7
- *     這種舊式非 Unicode 字型，伺服器沒裝就會印出亂碼發進群組
+ *   ・轉圖片要在伺服器裝 LibreOffice 和中文、泰文字型
+ *
+ * 泰國範本原本用 THAI6/THAI7 這種舊式字型：存的是英文鍵盤字母，靠字型畫成泰文，
+ * 沒裝字型的手機和電腦就整段顯示 royd'ko-v'[ibKym。已經全部轉成 Unicode 泰文
+ * （Leelawadee UI）。以後換範本，記得先確認泰文段落不是這種字型。
  * 連結是 reply 送出的，不佔推播額度。
  */
 
-/** 目的地城市 → 國籍（挑範本用）＋ 當地語言段落要印的英文地名 */
+/**
+ * 目的地城市 → [國籍（挑範本用）, 英文地名, 當地文字地名]
+ *
+ * 當地語言段落印的是第三欄，沒有才用英文。
+ * 目前只有泰國有第三欄：原本的泰國範本這一格就是泰文地名（用 Angsana New 印的），
+ * 夾在一整段泰文裡印「BANGKOK」，工人反而要多想一下。
+ * 越南、菲律賓、印尼的段落本來就是拉丁字母，英文地名直接可讀。
+ */
 const DESTINATION_MAP = {
   // 泰國
-  曼谷: ["th", "BANGKOK"], 清邁: ["th", "CHIANG MAI"], 清萊: ["th", "CHIANG RAI"],
-  烏隆: ["th", "UDON THANI"], 烏隆他尼: ["th", "UDON THANI"],
-  孔敬: ["th", "KHON KAEN"], 烏汶: ["th", "UBON RATCHATHANI"],
-  普吉: ["th", "PHUKET"], 合艾: ["th", "HAT YAI"],
+  曼谷: ["th", "BANGKOK", "กรุงเทพฯ"], 清邁: ["th", "CHIANG MAI", "เชียงใหม่"], 清萊: ["th", "CHIANG RAI", "เชียงราย"],
+  烏隆: ["th", "UDON THANI", "อุดรธานี"], 烏隆他尼: ["th", "UDON THANI", "อุดรธานี"],
+  孔敬: ["th", "KHON KAEN", "ขอนแก่น"], 烏汶: ["th", "UBON RATCHATHANI", "อุบลราชธานี"],
+  普吉: ["th", "PHUKET", "ภูเก็ต"], 合艾: ["th", "HAT YAI", "หาดใหญ่"],
   // 越南
   河內: ["vi", "HANOI"], 胡志明: ["vi", "HO CHI MINH"], 胡志明市: ["vi", "HO CHI MINH"],
   西貢: ["vi", "HO CHI MINH"], 峴港: ["vi", "DA NANG"], 岘港: ["vi", "DA NANG"],
@@ -5992,15 +6002,15 @@ function lookupDestination(text) {
   const raw = String(text || "").normalize("NFKC").replace(/\s+/g, "");
   if (!raw) return null;
   if (DESTINATION_MAP[raw]) {
-    const [nat, en] = DESTINATION_MAP[raw];
-    return { city: raw, nat, en };
+    const [nat, en, local = ""] = DESTINATION_MAP[raw];
+    return { city: raw, nat, en, local };
   }
   // 長的優先，避免「胡志明市」先被「胡志明」以外的短詞搶走
   const keys = Object.keys(DESTINATION_MAP).sort((a, b) => b.length - a.length);
   for (const k of keys) {
     if (raw.includes(k)) {
-      const [nat, en] = DESTINATION_MAP[k];
-      return { city: k, nat, en };
+      const [nat, en, local = ""] = DESTINATION_MAP[k];
+      return { city: k, nat, en, local };
     }
   }
   return null;
@@ -6580,7 +6590,7 @@ function buildNoticeFields({ items, person, englishName, destHint }) {
     班機起飛時間: out.depTime || "",
     班機抵達時間: out.arrTime || "",
     目的地: dest.city,
-    目的地原文: dest.en,
+    目的地原文: dest.local || dest.en,
     /*
       這兩欄訊息裡有就用，沒有就留白讓人印出來手寫。
 
