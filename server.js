@@ -6421,13 +6421,26 @@ function passportFor(ticket, person) {
 }
 
 /**
- * 票上每位乘客都印了中文名、而且沒有一個是這個人 → 一定不是他的票。
+ * 票上每位乘客都印了中文名、而且沒有一個像這個人 → 一定不是他的票。
  * 沒印中文名的票判斷不了，就不擋（交給日期、護照名那幾關）。
+ *
+ * 「像」而不是「一樣」：音譯名常換同音字，同一個人群組裡寫「蘇替拉」，
+ * 旅行社的票上寫「蘇替菈」。逐字比對會把他擋在自己的票外面。
+ * 這裡只用來排除「明顯不是」的人（黎文盛 對 蘇替菈／替達拉，一個字都不一樣），
+ * 差一個字的不擋，交給後面的日期和護照名檢查；護照名本身還是要完全一樣才給。
  */
+function zhNameSimilar(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length !== b.length || a.length < 3) return false;
+  let same = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] === b[i]) same++;
+  return same >= a.length - 1;
+}
 function ticketExcludes(ticket, person) {
   const ps = ticket?.passengers || [];
   const key = String(person || "").normalize("NFKC").replace(/\s+/g, "");
-  return ps.length > 0 && ps.every(p => p.zh) && !ps.some(p => p.zh === key);
+  return ps.length > 0 && ps.every(p => p.zh) && !ps.some(p => zhNameSimilar(p.zh, key));
 }
 
 /** 給人看的乘客清單：「YOESO/SUTHIDA、DUANGCHANG/THIDARAT」 */
