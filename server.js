@@ -5976,6 +5976,7 @@ const DESTINATION_MAP = {
   河內: ["vi", "HANOI"], 胡志明: ["vi", "HO CHI MINH"], 胡志明市: ["vi", "HO CHI MINH"],
   西貢: ["vi", "HO CHI MINH"], 峴港: ["vi", "DA NANG"], 岘港: ["vi", "DA NANG"],
   海防: ["vi", "HAI PHONG"], 榮市: ["vi", "VINH"], 芽莊: ["vi", "NHA TRANG"],
+  清化: ["vi", "THANH HOA"],
   // 菲律賓
   馬尼拉: ["ph", "MANILA"], 宿霧: ["ph", "CEBU"], 克拉克: ["ph", "CLARK"],
   達沃: ["ph", "DAVAO"], 卡加延: ["ph", "CAGAYAN DE ORO"],
@@ -6027,37 +6028,75 @@ function loadNoticeTemplate(nat, kind) {
  * 等說明文字進來再合併；順序顛倒（先打字後貼圖）也要能配對。
  */
 
+/**
+ * 比對地名前先把聲調拿掉、統一小寫。
+ *
+ * 越南文的機票寫 Hà Nội、Cao Hùng。原本是把「不是英文字母的字」直接刪掉，
+ * Hà Nội 就變成「h ni」，什麼都對不到 —— 機票明明讀到了，
+ * 通知書卻說找不到目的地。先分解再拿掉附加符號就會變回 ha noi；
+ * đ 是獨立字母不是附加符號，要另外換。
+ * 標點換成空白而不是刪掉，「Ha Noi (HAN)」才不會黏成 hanoihan。
+ */
+function foldPlace(name) {
+  return String(name || "")
+    .normalize("NFD").replace(/[̀-ͯ]/g, "")
+    .replace(/[đĐ]/g, "d")
+    .toLowerCase()
+    .replace(/[^a-z一-鿿฀-๿]+/g, " ")   // 保留英文、中文、泰文
+    .trim();
+}
+
+/*
+ * 三碼以內的機場代號要整個字對上才算。
+ * 用「包含」的話 han（河內）會吃到 Thanh Hoa、sub（泗水）會吃到 Subang，
+ * 城市就被換成另一個地方。
+ */
+function placeMatches(folded, key) {
+  if (/^[a-z]{1,3}$/.test(key)) return new RegExp(`(^| )${key}( |$)`).test(folded);
+  return folded.includes(key);
+}
+
 /** 台灣的機場名稱，用來判斷這段航程是離境還是入境 */
 const TW_AIRPORTS = [
   "taipei", "taoyuan", "tpe", "tsa", "songshan", "松山", "桃園", "台北", "臺北",
   "kaohsiung", "khh", "高雄", "taichung", "rmq", "台中", "臺中",
-  "tainan", "tnn", "台南", "臺南", "hualien", "花蓮", "taiwan", "台灣", "臺灣"
+  "tainan", "tnn", "台南", "臺南", "hualien", "花蓮", "taiwan", "台灣", "臺灣",
+  // 越南文（Trip.com 等越文介面的行程單）：高雄、台北、桃園、台中、台南、台灣、松山、花蓮
+  "cao hung", "dai bac", "dao vien", "dai trung", "dai nam", "dai loan", "tung son", "hoa lien",
+  // 泰文：台北、桃園、高雄、台中、台灣
+  "ไทเป", "เถาหยวน", "เกาสง", "ไถจง", "ไทจง", "ไต้หวัน"
 ];
 function isTaiwanAirport(name) {
-  const s = String(name || "").toLowerCase();
-  return TW_AIRPORTS.some(a => s.includes(a));
+  const s = foldPlace(name);
+  return Boolean(s) && TW_AIRPORTS.some(a => placeMatches(s, a));
 }
 
 /** 機場／城市寫法 → 通知書要的中文城市（對不到就原樣留著讓後面判斷） */
 const AIRPORT_CITY = {
-  "ha noi": "河內", hanoi: "河內", han: "河內", noi: "河內",
-  "ho chi minh": "胡志明", saigon: "胡志明", sgn: "胡志明",
+  "ha noi": "河內", hanoi: "河內", han: "河內", noi: "河內", "noi bai": "河內",
+  "ho chi minh": "胡志明", saigon: "胡志明", sgn: "胡志明", "tan son nhat": "胡志明",
   "da nang": "峴港", danang: "峴港", dad: "峴港",
-  "hai phong": "海防", haiphong: "海防", hph: "海防", vinh: "榮市",
-  bangkok: "曼谷", bkk: "曼谷", dmk: "曼谷", "don mueang": "曼谷",
+  "hai phong": "海防", haiphong: "海防", hph: "海防", "cat bi": "海防", vinh: "榮市",
+  "thanh hoa": "清化", thd: "清化",
+  bangkok: "曼谷", bkk: "曼谷", dmk: "曼谷", "don mueang": "曼谷", suvarnabhumi: "曼谷",
   "chiang mai": "清邁", cnx: "清邁", "udon thani": "烏隆", uth: "烏隆",
   "khon kaen": "孔敬", kkc: "孔敬", "ubon": "烏汶",
+  // 泰文：曼谷、清邁、烏隆、孔敬、烏汶
+  "กรุงเทพ": "曼谷", "เชียงใหม่": "清邁", "อุดร": "烏隆", "ขอนแก่น": "孔敬", "อุบล": "烏汶",
   manila: "馬尼拉", mnl: "馬尼拉", cebu: "宿霧", ceb: "宿霧",
   clark: "克拉克", crk: "克拉克", davao: "達沃",
   jakarta: "雅加達", cgk: "雅加達", surabaya: "泗水", sub: "泗水",
   medan: "棉蘭", kno: "棉蘭", semarang: "三寶壟", srg: "三寶壟",
   yogyakarta: "日惹", jog: "日惹", denpasar: "峇里", dps: "峇里"
 };
+// 長的先比：「noi bai」「ho chi minh」不要被短的先搶走
+const AIRPORT_CITY_KEYS = Object.keys(AIRPORT_CITY).sort((a, b) => b.length - a.length);
+
 function airportToCity(name) {
-  const s = String(name || "").toLowerCase().replace(/[^a-z一-鿿 ]/g, "").trim();
+  const s = foldPlace(name);
   if (!s) return "";
   if (AIRPORT_CITY[s]) return AIRPORT_CITY[s];
-  for (const [k, v] of Object.entries(AIRPORT_CITY)) if (s.includes(k)) return v;
+  for (const k of AIRPORT_CITY_KEYS) if (placeMatches(s, k)) return AIRPORT_CITY[k];
   return lookupDestination(name)?.city || "";
 }
 
@@ -6114,8 +6153,9 @@ flights    每一段航程一筆，照圖上由上到下的順序。
   flightNo 班機代碼，例如 VJ1935、BR397、CI703。
   depTime  起飛時間，24 小時制 HH:MM。
   arrTime  抵達時間，24 小時制 HH:MM。
-  from     出發地，照圖上的寫法，例如 Taichung、Kaohsiung、Ha Noi。
-  to       目的地，同樣照圖上的寫法。
+  from     出發地的英文城市名，例如 Kaohsiung、Taipei、Taichung、Hanoi、Ho Chi Minh、Bangkok、Manila、Jakarta。
+           圖上是越南文（Cao Hùng、Hà Nội、Đài Bắc）、泰文或中文時，也一律換成英文城市名。
+  to       目的地，同樣寫英文城市名。
 
 注意：
 ・只抓航班，不要抓票價、稅金、訂位代號、會員資訊。
@@ -6357,6 +6397,131 @@ function ticketToScheduleItems(ticket, company, person, todayYMD, sourceText, me
   return out;
 }
 
+/**
+ * 把機票上的航班資料補進某個人已經記下的行程。
+ *
+ * 回傳 null ＝ 日期一段都對不上，不是這個人的票；
+ * 回傳數字 ＝ 是他的票，補了幾筆（可能是 0 —— 訊息本來就寫齊了）。
+ * 這兩種一定要分開：0 筆也代表票對上了，護照英文名還是要記、票還是要清掉。
+ * 混成同一個 0 的話，訊息寫得越完整，護照名反而越記不到。
+ *
+ * 為什麼需要：「善德阮蔡懷 116/1/31～2/13 重出班機」自己就有日期，
+ * 會被當成一般行程記成出境、入境兩筆 —— 但只有日期。目的地、班機號、
+ * 起降時間都印在旁邊那張機票上，原本卻只從票上拿護照英文名，其餘整張丟掉，
+ * 結果打 !通知書 時說找不到目的地。
+ *
+ * 規則：
+ *   ・日期一樣的那一段：訊息沒寫的欄位用機票補，訊息有寫的不動（人打的優先）
+ *   ・日期不一樣的那一段：只補目的地 —— 改期不會改變要回哪個國家，
+ *     但班機號和時間是另一班飛機的，不能補
+ *   ・訊息沒提到、機票上有的那一段：整筆加進去
+ *   ・沒寫方向的「班機」，日期跟機票某一段一樣的，順便升格成出境／入境
+ * 一段日期都對不上就整張不碰 —— 很可能根本不是這個人的票。
+ */
+function mergeTicketIntoPerson(items, { ticket, company, person, todayYMD, sourceText, messageId }) {
+  const legs = ticketToScheduleItems(ticket, company, person, todayYMD, sourceText, messageId);
+  const mine = () => [...items.entries()]
+    .filter(([, v]) => v.person === person && FLIGHT_CATEGORIES.has(v.category));
+  if (!legs.some(l => mine().some(([, v]) => v.startDate === l.startDate))) return null;
+
+  let changed = 0;
+  for (const leg of legs) {
+    const hit = mine().find(([, v]) => v.category === leg.category)
+             || mine().find(([, v]) => v.category === "班機" && v.startDate === leg.startDate);
+    if (!hit) {
+      items.set(scheduleItemKey(leg), leg);
+      changed++;
+      continue;
+    }
+
+    const [key, cur] = hit;
+    const next = { ...cur, category: leg.category };
+    const fill = f => { if (!String(next[f] || "").trim() && leg[f]) next[f] = leg[f]; };
+    fill("destination");
+    if (cur.startDate === leg.startDate) {
+      ["flightNo", "depTime", "arrTime", "baggage"].forEach(fill);
+      // 彙整顯示的是 detail，補了班機號就一起寫進去，週五那份才看得到是哪一班
+      if (!cur.flightNo && next.flightNo && !String(next.detail || "").includes(next.flightNo)) {
+        next.detail = `${next.detail || ""} ${leg.detail}`.trim().slice(0, 80);
+      }
+    }
+
+    const { updatedAt: _a, ...a } = cur, { updatedAt: _b, ...b } = next;
+    if (JSON.stringify(a) === JSON.stringify(b)) continue;
+    next.updatedAt = Date.now();
+    const newKey = scheduleItemKey(next);
+    if (newKey !== key) items.delete(key);
+    items.set(newKey, next);
+    changed++;
+  }
+  return changed;
+}
+
+/** 護照名比對用：「BUI, THI HONG」和「bui thi hong」要算同一個 */
+function flatPassport(s) {
+  return String(s || "").toUpperCase().replace(/[^A-Z ]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * 這個人已經記過護照名、而且跟票上的不一樣 → 不是他的票。
+ *
+ * 工廠常常一批人搭同一班飛機，光看日期分不出來。
+ * 沒有這一關，第二個人的票會被補到第一個人身上，連英文名都被蓋掉。
+ */
+async function passportConflicts(gid, person, passenger) {
+  if (!passenger) return false;
+  const doc = await db.collection("workerNames")
+    .doc(`${safeFieldKey(gid)}__${safeFieldKey(person)}`).get().catch(() => null);
+  const known = doc?.exists ? doc.data().englishName || "" : "";
+  return Boolean(known) && flatPassport(known) !== flatPassport(passenger);
+}
+
+/**
+ * 併完之後的收尾：存檔、記住護照英文名和公司、把這張票從待配對清掉。
+ * 三個入口（說明後到、說明先到、打 !通知書 時）共用。
+ */
+async function settleMergedTicket(gid, { ticket, person, company }) {
+  await persistSchedule(gid);
+  await rememberWorker(gid, person, { englishName: ticket.passenger || "", company });
+  const pend = await loadPendingTickets(gid);
+  const sig = JSON.stringify(ticket.flights);
+  const i = pend.tickets.findIndex(t => JSON.stringify(t.flights) === sig);
+  if (i >= 0) {
+    pend.tickets.splice(i, 1);
+    await savePendingTickets(gid, pend);
+  }
+}
+
+/**
+ * 先打說明、後貼機票的順序（上次黃文中就是這樣）。
+ *
+ * 貼圖時沒有等著的說明可以配，但三十分鐘內剛記下某個人的航班、
+ * 日期又跟票上一樣 —— 那多半就是這個人的票。
+ * 只有一個人符合才綁；同一天有兩個人要飛就不猜，留給 !通知書 時用英文名分辨。
+ */
+async function attachTicketToRecentRecord(gid, ticket, messageId) {
+  const st = await getScheduleState(gid);
+  const since = Date.now() - TICKET_PAIR_WINDOW_MS;
+  const dates = new Set(ticket.flights.map(f => f.date));
+  const recent = [...st.items.values()].filter(x =>
+    FLIGHT_CATEGORIES.has(x.category) && (x.updatedAt || 0) >= since && dates.has(x.startDate));
+  const people = [...new Set(recent.map(x => x.person))];
+  if (people.length !== 1) return null;
+
+  const person = people[0];
+  if (await passportConflicts(gid, person, ticket.passenger)) return null;
+  const company = recent.find(x => x.company)?.company
+    || [...st.items.values()].find(x => x.person === person && x.company)?.company || "";
+  const n = mergeTicketIntoPerson(st.items, {
+    ticket, company, person, todayYMD: taipeiYMD(),
+    sourceText: `${company}${person}　機票圖：${ticket.passenger || "（無英文名）"}`, messageId
+  });
+  if (n === null) return null;
+  await settleMergedTicket(gid, { ticket, person, company });
+  console.log(`🎫 機票補進剛記的行程：${gid} ${company}-${person} ${n} 筆`);
+  return { person, company, n };
+}
+
 /** 22600 → 22,600。通知書上的金額加千分位比較好讀，也比較不會看錯位數 */
 function formatFare(v) {
   const n = String(v || "").replace(/[^\d]/g, "");
@@ -6594,8 +6759,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
     比對前先把標點和大小寫正規化，不然機票的「BUI, THI HONG」和手打的
     「BUI THI HONG」每次都會誤報。
   */
-  const flat = s => String(s).toUpperCase().replace(/[^A-Z ]/g, " ").replace(/\s+/g, " ").trim();
-  const nameMismatch = typed && onTicket && flat(typed) !== flat(onTicket) ? onTicket : "";
+  const nameMismatch = typed && onTicket && flatPassport(typed) !== flatPassport(onTicket) ? onTicket : "";
   /*
     還有一張沒對到人的機票時，就地接起來，不要叫人再去打一遍說明文字。
 
@@ -6624,6 +6788,36 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
       if (paired) {
         if (!englishName && waiting.passenger) englishName = waiting.passenger.toUpperCase();
         console.log(`🎫 !通知書 就地配對：${gid} ${company}-${name}`);
+      }
+    }
+  } else {
+    /*
+      有班機記錄，但缺目的地或班機資料，而三十分鐘內貼過一張日期對得上的機票 ——
+      當場補進來，不要叫人重打說明。
+
+      前面那兩個入口（說明後到、說明先到）在「同一天有好幾個人飛」時會刻意不猜，
+      這裡有人指名道姓了，再加上英文名可以比對，就分得出是哪一張。
+    */
+    const mine = [...st.items.values()].filter(x => x.person === name && FLIGHT_CATEGORIES.has(x.category));
+    if (mine.some(x => !x.destination || !x.flightNo || !x.depTime)) {
+      const pend = await loadPendingTickets(gid).catch(() => null);
+      const dates = new Set(mine.map(x => x.startDate));
+      const want = flatPassport(englishName);
+      const cands = (pend?.tickets || []).filter(t =>
+        t.flights?.some(f => dates.has(f.date)) &&
+        (!want || !t.passenger || flatPassport(t.passenger) === want));
+      if (cands.length === 1) {
+        const ticket = cands[0];
+        const company = mine.find(x => x.company)?.company || typedCompany || rememberedCompany || "";
+        const n = mergeTicketIntoPerson(st.items, {
+          ticket, company, person: name, todayYMD: taipeiYMD(),
+          sourceText: `${company}${name}　機票圖：${ticket.passenger || "（無英文名）"}`, messageId: null
+        });
+        if (n !== null) {
+          await settleMergedTicket(gid, { ticket, person: name, company });
+          if (!englishName && ticket.passenger) englishName = ticket.passenger.toUpperCase();
+          console.log(`🎫 !通知書 補上機票資料：${gid} ${company}-${name} ${n} 筆`);
+        }
       }
     }
   }
@@ -6808,6 +7002,12 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
   */
   const done = await tryPairTicket(gid, { ticket: out.ok ? out.ticket : null, messageId, bumpCount: true });
 
+  // 沒有等著的說明可配：看看是不是剛剛才打過說明的那個人（先打字、後貼圖）
+  if (!done && out.ok && out.ticket) {
+    await attachTicketToRecentRecord(gid, out.ticket, messageId)
+      .catch(e => console.error("機票補進行程失敗:", gid, e.message));
+  }
+
   // 真的壞掉要講。安靜失敗的話，根本分不出是壞了還是還沒部署
   if (!out.ok) {
     return replyText(replyToken,
@@ -6864,24 +7064,32 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
     const rec = await recordScheduleFromMessage(gid, text, messageId);
 
     /*
-      帶日期的說明（「善德黃文中 桃園-河內 01/08 VJ941…」）走的是上面這條，
-      不會進機票配對。但旁邊可能正好有一張還沒認領的機票圖，
-      上面印著護照英文名 —— 那是訊息裡永遠不會有、卻是通知書必要的東西。
+      帶日期的說明（「善德阮蔡懷 116/1/31～2/13 重出班機」）走的是上面這條，
+      不會進機票配對。但前面可能正好有一張還沒認領的機票圖。
 
-      只在「這則訊息剛好記到一個人」且「只有一張待配對的票」時才綁，
-      兩邊都唯一才不會把別人的護照名安到這個人身上。
+      原本只從那張票拿護照英文名，其餘整張丟掉 —— 可是訊息裡只有日期，
+      目的地、班機號、起降時間都在票上，丟掉之後通知書就說找不到目的地。
+      現在整張併進來（規則見 mergeTicketIntoPerson）。
+
+      只在「這則訊息剛好記到一個人」且「只有一張待配對的票」時才併，
+      而且日期要對得上、護照名不能跟這個人已知的衝突，才不會把別人的票安到他身上。
+      對不上就把票留著，可能是下一則說明的。
     */
     if (TICKET_OCR_ENABLED && rec.people.length === 1) {
       const pend = await loadPendingTickets(gid);
-      if (pend.tickets.length === 1 && pend.tickets[0].passenger) {
-        const person = rec.people[0];
-        const passport = pend.tickets[0].passenger.toUpperCase();
-        const co = [...getScheduleState(gid).items.values()]
-          .find(x => x.person === person && x.company)?.company || "";
-        await rememberWorker(gid, person, { englishName: passport, company: co });
-        pend.tickets = [];
-        await savePendingTickets(gid, pend);
-        console.log(`🎫 護照名已對上：${gid} ${person} = ${passport}`);
+      const ticket = pend.tickets.length === 1 ? pend.tickets[0] : null;
+      const person = rec.people[0];
+      if (ticket && !(await passportConflicts(gid, person, ticket.passenger))) {
+        const st = await getScheduleState(gid);
+        const company = [...st.items.values()].find(x => x.person === person && x.company)?.company || "";
+        const n = mergeTicketIntoPerson(st.items, {
+          ticket, company, person, todayYMD: taipeiYMD(),
+          sourceText: `${company}${person}　機票圖：${ticket.passenger || "（無英文名）"}`, messageId
+        });
+        if (n !== null) {
+          await settleMergedTicket(gid, { ticket, person, company });
+          console.log(`🎫 機票併進說明：${gid} ${company}-${person} ${n} 筆`);
+        }
       }
     }
   } catch (e) {
