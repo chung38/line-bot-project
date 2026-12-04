@@ -5014,6 +5014,8 @@ function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
     status: item.status === "planned" ? "planned" : "confirmed",
     sourceText: String(sourceText || "").slice(0, 500),
     messageId: messageId || null,
+    // 這筆是什麼時候「打」進來的。updatedAt 會因為後來補機票資料而變新，不能拿來判斷哪則訊息比較新
+    recordedAt: Date.now(),
     updatedAt: Date.now()
   };
 }
@@ -5157,7 +5159,23 @@ function fillFromOlder(newer, older) {
  */
 function pickSurvivor(a, b) {
   if (a.startDate === b.startDate && a.status !== b.status) return a.status === "planned" ? [b, a] : [a, b];
-  return (a.updatedAt || 0) >= (b.updatedAt || 0) ? [a, b] : [b, a];
+  return newerMessage(a, b) ? [a, b] : [b, a];
+}
+
+/**
+ * a 是不是比 b 晚打進來的訊息。
+ *
+ * 不能看 updatedAt：貼機票時會把票上的目的地補進這個人的記錄，updatedAt 跟著變新 ——
+ * 西莉拉就是這樣，舊的「12/22 離境（未定）」被補了一下，合併時反而蓋掉了後來訂好的 12/26。
+ * 依序看：recordedAt（新記錄才有）→ LINE 訊息編號（越晚越大）→ 最後才用 updatedAt。
+ */
+function newerMessage(a, b) {
+  if (a.recordedAt && b.recordedAt && a.recordedAt !== b.recordedAt) return a.recordedAt > b.recordedAt;
+  const ma = String(a.messageId || ""), mb = String(b.messageId || "");
+  if (/^\d{6,}$/.test(ma) && /^\d{6,}$/.test(mb) && ma !== mb) {
+    return ma.length !== mb.length ? ma.length > mb.length : ma > mb;
+  }
+  return (a.updatedAt || 0) >= (b.updatedAt || 0);
 }
 
 /** 兩筆講同一件事：留下 pickSurvivor 選的那筆、空欄位用另一筆補，開票標記不能弄丟 */
@@ -5336,9 +5354,9 @@ function mergeCompanylessDuplicates(items) {
     }
     if (!host) continue;
 
-    // 兩筆講同一件事，留比較新的內容，但要掛在有公司的那把鍵上
-    const winner = (v.updatedAt || 0) >= (host.updatedAt || 0) ? v : host;
-    fixes.push({ dropKey: key, hostKey, value: { ...winner, company: host.company } });
+    // 兩筆講同一件事，留後來那則訊息的內容（見 pickSurvivor），掛在有公司的那把鍵上。
+    // 不能比 updatedAt：舊那筆被貼機票時碰過就會變新，西莉拉的 12/22 未定就這樣蓋掉了 12/26
+    fixes.push({ dropKey: key, hostKey, value: mergeTwoRecords(host, v, host.company) });
   }
 
   for (const f of fixes) {
@@ -6467,7 +6485,8 @@ function dateGroupsOf(list) {
  *   人　　 依人（同一個人的事集中在一段）
  */
 function digestSections(view, items, todayYMD) {
-  const list = [...items.values()];
+  // 先照日期排：月份段落是照第一次遇到的順序建的，沒排的話 3 月會排在 2 月前面
+  const list = [...items.values()].sort(sortByStart);
   if (view === "分類") {
     const byCat = new Map();
     for (const it of list) {
@@ -7337,8 +7356,13 @@ function mergeTicketIntoPerson(items, { ticket, company, person, todayYMD, sourc
 
   let changed = 0;
   for (const leg of legs) {
-    const hit = mine().find(([, v]) => v.category === leg.category)
-             || mine().find(([, v]) => v.category === "班機" && v.startDate === leg.startDate);
+    /*
+      同一天的優先。這個人可能同時有兩筆出境（沒寫公司的舊 12/22、有公司的新 12/26，還沒合併），
+      只找「第一筆出境」會補到舊的那筆 —— 班機號沒補上，舊那筆的 updatedAt 還變新。
+    */
+    const hit = mine().find(([, v]) => v.category === leg.category && v.startDate === leg.startDate)
+             || mine().find(([, v]) => v.category === "班機" && v.startDate === leg.startDate)
+             || mine().find(([, v]) => v.category === leg.category);
     if (!hit) {
       items.set(scheduleItemKey(leg), leg);
       changed++;
