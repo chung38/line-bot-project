@@ -6320,6 +6320,17 @@ async function sendDigestReply(replyToken, gid, body, before = []) {
     return true;
   } catch (e) {
     console.error("彙整 reply 失敗:", gid, e.response?.data || e.message);
+    // 卡片被 LINE 退回（400）時 reply token 還沒用掉：換文字版再送一次
+    if (body?.fallbackText && e.response?.status === 400) {
+      try {
+        const alt = [...before.filter(Boolean), body.fallbackText].map(t => buildTextMessage(t)).slice(0, 5);
+        await client.replyMessage(replyToken, alt.length === 1 ? alt[0] : alt);
+        console.warn("📋 彙整卡片被退回，已改送文字版:", gid);
+        return true;
+      } catch (e2) {
+        console.error("彙整文字版也送不出去:", gid, e2.response?.data || e2.message);
+      }
+    }
     if (DIGEST_ALLOW_PUSH) {
       try {
         await client.pushMessage(gid, msgs.length === 1 ? msgs[0] : msgs);
@@ -6361,6 +6372,8 @@ async function digestNotes(gid, visible, overdue) {
 */
 const DIGEST_FLEX = process.env.DIGEST_FLEX !== "false";
 const FLEX_BUBBLE_MAX_BYTES = 28000;   // LINE 上限 30 KB，留一點餘裕
+// 卡片寬度：giga 在手機上會貼滿到螢幕右邊，太滿；mega 是 LINE 一般卡片的寬度，右邊留一點空
+const FLEX_BUBBLE_SIZE = process.env.FLEX_BUBBLE_SIZE || "mega";
 
 const FLEX_COLOR = {
   brand: "#1F5F4A", brandSub: "#CFE6DC", ink: "#1F2328", sub: "#6B7280", faint: "#9AA0A6",
@@ -6544,9 +6557,9 @@ function buildDigestFlex(view, items, notes, todayYMD, { slots = 5, title } = {}
   let cont = false;
   const size = () => Buffer.byteLength(JSON.stringify(body));
   const flush = () => {
-    bubbles.push({ type: "bubble", size: "giga", header: header(cont),
+    bubbles.push({ type: "bubble", size: FLEX_BUBBLE_SIZE, header: header(cont),
       body: fxBox("vertical", body.length ? body : [fxText("（沒有資料）", { size: "sm", color: FLEX_COLOR.sub })],
-        { paddingAll: "14px", paddingTop: "4px" }) });
+        { paddingAll: "12px", paddingTop: "4px" }) });
     body = []; cont = true;
   };
 
@@ -6596,7 +6609,11 @@ function buildDigestMessages(view, items, notes, todayYMD, { slots = 5, text = f
   if (DIGEST_FLEX && !text) {
     try {
       const flex = buildDigestFlex(view, items, notes, todayYMD, { slots });
-      if (flex) return flex;
+      if (flex) {
+        // LINE 不收卡片時（格式被退回）改送這份文字，見 sendDigestReply
+        flex.fallbackText = buildDigestText(view, items, notes, todayYMD);
+        return flex;
+      }
       console.warn("📋 彙整卡片放不下，改送文字版");
     } catch (e) {
       console.error("📋 彙整卡片組不出來，改送文字版:", e.message);
@@ -7771,6 +7788,74 @@ function endOfTaipeiDay(ymd, plusDays = 0) {
  * 同一個人重複打：欄位值沒變就回同一個連結（使用者要求「有輸出就不用
  * 再輸出第二次，除非日期有更新」）；變了就換新的，舊連結同時失效。
  */
+/**
+ * !通知書 的回覆卡片，跟彙整同一套樣式：
+ *   綠色標題（國家・單程／來回）→ 姓名、英文名、公司 → 一段一段的班機（左邊日期欄、班機號＋出境／入境標籤）
+ *   → 開票期限、接機、機票費 → 要注意的事（橘色框）→ 「打開通知書」按鈕。
+ * 連結不是 http(s) 開頭（沒設 NOTICE_BASE_URL）就回 null，呼叫端改回文字 —— 按鈕的網址不合法，整則會被 LINE 退回。
+ */
+function buildNoticeFlex({ nat, kind, f, out, back, name, englishName, notes, url, expiry, reused, altText }) {
+  if (!/^https?:\/\//.test(url || "")) return null;
+  const leg = (ymd, cat, flightNo, dep, arr, from, to) => {
+    const d = new Date(ymd + "T00:00:00Z");
+    const left = fxBox("vertical", [
+      fxText(`${d.getUTCMonth() + 1}/${d.getUTCDate()}`, { size: "sm", weight: "bold", color: FLEX_COLOR.ink }),
+      fxText(`週${WD_SHORT[d.getUTCDay()]}`, { size: "xxs", color: FLEX_COLOR.faint }),
+      fxText(`${d.getUTCFullYear() - 1911}年`, { size: "xxs", color: FLEX_COLOR.faint })
+    ], { width: "48px", flex: 0 });
+    const route = [from, to].filter(Boolean).join(" → ");
+    const time = [dep, arr].filter(Boolean).join("-") || "（無時間）";
+    const right = fxBox("vertical", [
+      fxBox("horizontal", [fxText(flightNo || "（無班機號）", { size: "sm", weight: "bold", color: FLEX_COLOR.ink, flex: 1, wrap: true }),
+        flexTag(cat, FLEX_TAG[cat] || FLEX_TAG_OTHER)], { spacing: "sm" }),
+      fxText([route, time].filter(Boolean).join("・"), { size: "xs", color: FLEX_COLOR.sub, wrap: true })
+    ], { flex: 1, spacing: "xs" });
+    return fxBox("horizontal", [left, right], { spacing: "md", paddingTop: "md", paddingBottom: "md" });
+  };
+  const twOut = isFilledField(f.出發機場) ? f.出發機場 : "";
+  const twBack = back?.twAirport || twOut;
+
+  const body = [
+    fxText(name, { size: "lg", weight: "bold", color: FLEX_COLOR.ink, wrap: true }),
+    ...(englishName ? [fxText(englishName, { size: "xs", color: FLEX_COLOR.ink, wrap: true })] : []),
+    fxText(f.公司名 || "（沒有公司全名）", { size: "xs", color: FLEX_COLOR.sub, wrap: true }),
+    fxBox("vertical", [], { margin: "md" }),
+    fxSep(),
+    leg(out.startDate, "出境", f.班機代碼, f.班機起飛時間, f.班機抵達時間, twOut, f.目的地)
+  ];
+  if (kind === "round" && back) {
+    body.push(fxSep(), leg(back.startDate, "入境", f.回程班機代碼, f.回程班機起飛時間, f.回程班機抵達時間, f.目的地, twBack));
+  }
+  const info = [
+    ["開票期限", f.開票期限], ["接機", f.接機時間], ["機票+接送", isFilledField(f.機票費含接送) ? `NT$${f.機票費含接送.trim()}` : ""]
+  ].filter(([, v]) => isFilledField(v));
+  if (info.length) {
+    body.push(fxSep(), fxBox("vertical", info.map(([k, v]) => fxBox("horizontal", [
+      fxText(k, { size: "xs", color: FLEX_COLOR.sub, flex: 0 }),
+      fxText(String(v).trim(), { size: "xs", color: FLEX_COLOR.ink, weight: "bold", align: "end", wrap: true, flex: 1 })
+    ], { spacing: "md" })), { spacing: "sm", paddingTop: "md" }));
+  }
+  body.push(...notes.map(flexNote));
+
+  return {
+    type: "flex", altText: altText.slice(0, 1500),
+    contents: {
+      type: "bubble", size: FLEX_BUBBLE_SIZE,
+      header: fxBox("vertical", [
+        fxText("通知書", { size: "lg", weight: "bold", color: "#FFFFFF" }),
+        fxText(`${NATION_LABEL[nat]}・${kind === "round" ? "來回" : "單程"}`, { size: "xs", color: FLEX_COLOR.brandSub })
+      ], { backgroundColor: FLEX_COLOR.brand, paddingAll: "14px", paddingStart: "16px" }),
+      body: fxBox("vertical", body, { paddingAll: "16px", paddingTop: "14px" }),
+      footer: fxBox("vertical", [
+        { type: "button", style: "primary", color: FLEX_COLOR.brand, height: "sm",
+          action: { type: "uri", label: "打開通知書", uri: url } },
+        fxText(`${reused ? "內容跟上次一樣，沿用同一個連結・" : ""}連結 ${expiry} 前有效`,
+          { size: "xxs", color: FLEX_COLOR.faint, align: "center", wrap: true })
+      ], { spacing: "sm", paddingAll: "12px", paddingTop: "0px" })
+    }
+  };
+}
+
 async function handleNoticeCommand({ gid, replyToken, rest }) {
   await loadCompanyMaster();   // parseNoticeArgs 要靠客戶主檔才認得出公司
   const { name, englishName: typed, city, company: typedCompany } = parseNoticeArgs(rest);
@@ -7956,15 +8041,42 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
       : `⚠ 同一天還有「${other}」，名字很像，確認不是同一人再發`);
   }
 
-  lines.push(
-    "",
-    reused ? "（內容與上次相同，沿用同一個連結）" : "",
-    `${NOTICE_BASE_URL || ""}/n/${token}`,
-    `連結 ${formatDisplayDate(taipeiYMD(new Date(expiresAt + 8 * 3600 * 1000)))} 前有效`
-  );
+  const url = `${NOTICE_BASE_URL || ""}/n/${token}`;
+  const expiry = formatDisplayDate(taipeiYMD(new Date(expiresAt + 8 * 3600 * 1000)));
+  lines.push("", reused ? "（內容與上次相同，沿用同一個連結）" : "", url, `連結 ${expiry} 前有效`);
+  const text = lines.filter(x => x !== undefined).join("\n").replace(/\n{3,}/g, "\n\n");
 
   console.log(`📄 通知書：${gid} ${name} ${r.nat}-${r.kind}${reused ? "（沿用）" : ""}`);
-  return replyText(replyToken, lines.filter(x => x !== undefined).join("\n").replace(/\n{3,}/g, "\n\n"));
+
+  // 卡片版：要注意的事集中在一個橘色框（跟彙整一樣）；文字版留著當通知預覽，也是組不出卡片時的備案
+  const warn = [];
+  if (r.missing.length) warn.push(`抓不到：${r.missing.join("、")}`);
+  if (nameMismatch) warn.push(`機票上是「${nameMismatch}」，這份用你打的`);
+  for (const p of similar) {
+    const other = p.a === name ? p.b : p.a;
+    warn.push(p.same ? `同一天還有「${other}」，英文名一樣，應該是同一人，記錄可能重複了`
+                     : `同一天還有「${other}」，名字很像，確認不是同一人再發`);
+  }
+  if (blank.length) warn.push(`${blank.join("、")}會留白，請列印後手寫`);
+  const notes = warn.length ? [{ tone: "amber", title: "請注意", lines: warn }] : [];
+  let card = null;
+  if (DIGEST_FLEX) {
+    try {
+      card = buildNoticeFlex({ nat: r.nat, kind: r.kind, f, out: r.out, back: r.back, name, englishName,
+        notes, url, expiry, reused, altText: text });
+    } catch (e) {
+      console.error("📄 通知書卡片組不出來，改送文字:", e.message);
+    }
+  }
+  if (!card) return replyText(replyToken, text);
+  try {
+    await client.replyMessage(replyToken, card);
+  } catch (e) {
+    // LINE 不收這張卡（格式不合）時 reply token 還沒用掉，改送文字版，至少拿得到連結
+    console.error("⚠️ 通知書卡片 reply 失敗，改送文字:", e.response?.data || e.message);
+    await replyText(replyToken, text);
+  }
+  return null;
 }
 
 /**
