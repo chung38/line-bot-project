@@ -526,6 +526,8 @@ async function viewSchedule(gid) {
         <div class="schedule-subject">
           <span class="tag">${escapeHtml(it.category)}</span>
           ${escapeHtml([it.company, it.person].filter(Boolean).join("-") || "（未標示）")}
+          ${it.status === "planned" ? "（未定）" : ""}
+          ${it.category === "開票期限" ? (it.ticketedAt ? "✅已開票" : it.expired ? "🔴過了還沒開票" : "") : ""}
           ${it.detail ? `　${escapeHtml(it.detail)}` : ""}
         </div>
         ${it.sourceText ? `<div class="schedule-source">${escapeHtml(it.sourceText)}</div>` : ""}

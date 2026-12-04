@@ -155,6 +155,12 @@ const DIGEST_SOON_DAYS = Number(process.env.DIGEST_SOON_DAYS ?? 7);
 const DIGEST_MAX_PENDING_DAYS = Number(process.env.DIGEST_MAX_PENDING_DAYS ?? 7);
 
 /*
+  開票期限過了、群組裡又沒看到開票，彙整要繼續提醒幾天（過了就不留）。
+  沒開票，訂位會被航空公司取消 —— 這種不能跟一般過期的事項一樣安靜消失。
+*/
+const TICKET_OVERDUE_KEEP_DAYS = Number(process.env.TICKET_OVERDUE_KEEP_DAYS ?? 7);
+
+/*
   reply 送不出去時要不要改用 push。預設關閉。
 
   push 是按群組人數計費的，輕用量方案一個月只有 200 則，
@@ -4812,6 +4818,9 @@ proposal 的關鍵是「有好幾個選項要挑」或「如果…就…」這�
         開票期限 2027-04-27，status confirmed。
       只有一個行程，沒有別的選項，所以不是 proposal。
 
+「已開票／開好票了／出票了」這句話本身不是一件要記的事，不要另外輸出一筆
+（程式會自己把那個人的開票期限標成已開票）。同一則有班機日期的，班機照常記、status confirmed。
+
 同一則訊息可以同時有不同階段，要逐筆判，不要整則一起算：
   「黃文中改訂1/6廉航桃園午班機出境
     看工人有沒有意見，如果要搭一般航空早班機要補差額大約2500元台幣」
@@ -5040,17 +5049,42 @@ const LEGACY_CATEGORY_RENAMES = { 去程: "出境", 回程: "入境" };
  * 新進來的訊息已經會自己補公司，但先前存壞的要在載入時收拾乾淨，
  * 不然它會一直賴到過期為止。保留比較新的那一筆內容，掛在有公司的鍵底下。
  */
-/**
- * 兩個公司名講的是同一家：一個包含另一個（大成／大成柳營肉廠）。
- * 群組裡有人寫簡稱、有人寫到廠區，原本逐字比對就變成兩家公司，
- * 同一個人同一件事記成兩筆，新的確定記錄也蓋不掉舊的未定記錄。
- */
-function companiesCompatible(a, b) {
+/*
+  公司名寫法不同時，什麼情況算同一家？
+
+  不能用「一個包含另一個」判斷。大成是集團：大成生技、大成柳營肉品、大成柳營土雞…
+  而且同在柳營的幾家，群組裡常常都直接打「大成柳營」。「大成柳營」包含在
+  「大成柳營肉品」裡，也包含在「大成柳營土雞」裡 —— 用包含去併，
+  土雞廠的阿里會被併進肉品廠的阿里，通知書就印成另一家公司。
+
+  所以只有後台客戶資料「明講」是同一家才併：兩個寫法都完全等於同一筆客戶的
+  簡稱／代碼／全名（而且只對到那一筆）。其餘一律分開記，彙整裡再提醒人確認
+  （見 findCompanyVariants）—— 提醒錯了只是多看一行，併錯了是一筆資料不見。
+*/
+
+/** 寫法互相包含、或開頭兩個字一樣（大成／大成柳營肉廠、大成柳營肉品／大成柳營土雞）—— 只拿來提醒，不拿來併 */
+function companiesRelated(a, b) {
   const x = normalizeCompanyKey(a), y = normalizeCompanyKey(b);
-  return Boolean(x) && Boolean(y) && (x.includes(y) || y.includes(x));
+  if (!x || !y || x === y) return false;
+  if (x.includes(y) || y.includes(x)) return true;
+  return [...x].slice(0, 2).join("") === [...y].slice(0, 2).join("") && [...x].length >= 2 && [...y].length >= 2;
 }
-function longerCompany(a, b) {
-  return String(b || "").length > String(a || "").length ? b : a;
+
+/** 後台客戶資料裡，簡稱／代碼／全名「完全一樣」而且只有一筆 → 那筆的 id。包含比對不算 */
+function exactCompanyId(name) {
+  const key = normalizeCompanyKey(name);
+  if (!key) return null;
+  const hits = companyMasterDocs
+    .filter(x => x.enabled !== false)
+    .filter(x => ["short", "code", "fullName"].some(f => normalizeCompanyKey(x[f]) === key));
+  return hits.length === 1 ? hits[0].id : null;
+}
+
+/** 兩個寫法在後台客戶資料裡是同一筆 */
+function sameCompanyByMaster(a, b) {
+  if (!a || !b || a === b) return false;
+  const x = exactCompanyId(a);
+  return Boolean(x) && x === exactCompanyId(b);
 }
 
 /** 同一天的同一件事：新記錄沒寫的欄位用舊記錄補（人打的新內容優先） */
@@ -5060,46 +5094,129 @@ function fillFromOlder(newer, older) {
   for (const f of ["destination", "twAirport", "flightNo", "depTime", "arrTime", "fare", "pickup", "baggage"]) {
     if (!String(out[f] || "").trim() && older[f]) out[f] = older[f];
   }
+  // 彙整顯示的是 detail：補到班機號就一起寫進去，不然彙整上看不到是哪一班
+  if (!newer.flightNo && out.flightNo && !String(out.detail || "").includes(out.flightNo)) {
+    const times = [out.depTime, out.arrTime].filter(Boolean).join("-");
+    out.detail = `${out.detail || ""} ${out.flightNo}${times ? " " + times : ""}`.trim().slice(0, 80);
+  }
   return out;
 }
 
 /**
- * 新記錄進來前：同一個人、同一類、公司名相容但寫法不同的舊記錄，由新的取代。
- * 跟同一把鍵覆蓋是一樣的意思（新的訊息就是最新狀態），只是鍵上的公司名寫法不同。
- * 公司名留比較長、比較具體的那個（保留廠區）。回傳合併了幾筆。
+ * 同一件事記成兩筆、要併成一筆時，留哪一筆的內容。
+ * 同一天的：確定的贏過未定的 —— 「麻煩訂機票」（未定）之後才會有訂好的那筆，
+ * 而未定那筆的 updatedAt 可能因為後來補機票資料而比較新，不能只看時間。
+ * 不同天的：看時間，新的訊息才是最新的安排（改期）。回傳 [留下的, 拿來補欄位的]
  */
-function foldCompanyVariants(items, item) {
+function pickSurvivor(a, b) {
+  if (a.startDate === b.startDate && a.status !== b.status) return a.status === "planned" ? [b, a] : [a, b];
+  return (a.updatedAt || 0) >= (b.updatedAt || 0) ? [a, b] : [b, a];
+}
+
+/**
+ * 新記錄進來前：同一個人、同一類、後台登記成同一家公司（只是寫法不同）的舊記錄，由新的取代。
+ * 跟同一把鍵覆蓋是一樣的意思，只是鍵上的公司名寫法不同。回傳取代了幾筆。
+ */
+function foldMasterCompanyVariants(items, item) {
   if (!item.person || !item.company) return 0;
   let n = 0;
   for (const [k, v] of [...items]) {
     if (v.person !== item.person || v.category !== item.category) continue;
-    if (!v.company || v.company === item.company || !companiesCompatible(v.company, item.company)) continue;
-    Object.assign(item, fillFromOlder(item, v), { company: longerCompany(item.company, v.company) });
+    if (!sameCompanyByMaster(v.company, item.company)) continue;
+    Object.assign(item, fillFromOlder(item, v));
     items.delete(k);
     n++;
   }
   return n;
 }
 
-/** 啟動時：已經存著的「公司名寫法不同」重複記錄合併一次（留新的、公司名留長的） */
-function mergeCompanyVariantDuplicates(items) {
-  let n = 0;
-  for (const [key, v] of [...items]) {
-    if (!items.has(key) || !v.person || !v.company) continue;
-    for (const [k2, v2] of [...items]) {
-      if (k2 === key || !items.has(k2)) continue;
-      if (v2.person !== v.person || v2.category !== v.category || !v2.company) continue;
-      if (v2.company === v.company || !companiesCompatible(v.company, v2.company)) continue;
-      const [newer, older, olderKey] = (v.updatedAt || 0) >= (v2.updatedAt || 0) ? [v, v2, k2] : [v2, v, key];
-      const merged = { ...fillFromOlder(newer, older), company: longerCompany(v.company, v2.company) };
-      items.delete(key); items.delete(k2);
-      items.set(scheduleItemKey(merged), merged);
-      console.log(`🏭 合併公司名寫法不同的重複記錄：${v.company}／${v2.company} ${v.person} ${v.category}`);
-      n++;
-      break;
-    }
+/**
+ * 同一個名字記在寫法相關、但不能確定是同一家的公司底下 —— 交給人判斷。
+ * 例：西莉拉在「大成」和「大成柳營肉廠」各有記錄；可能是同一人寫法詳略不同，
+ * 也可能是集團裡兩個廠各有一位西莉拉。後台登記成同一家的不提醒（已經會自己併）。
+ * 公司名完全無關的（善德的阿里／聚隆的阿里）是常見的同名，不提醒。
+ */
+function findCompanyVariants(items) {
+  const byPerson = new Map();
+  for (const it of items.values()) {
+    if (!it.person || !it.company) continue;
+    if (!byPerson.has(it.person)) byPerson.set(it.person, new Set());
+    byPerson.get(it.person).add(it.company);
   }
-  return n;
+  const out = [];
+  for (const [person, set] of byPerson) {
+    const cs = [...set];
+    const related = cs.filter(c => cs.some(d => d !== c && companiesRelated(c, d) && !sameCompanyByMaster(c, d)));
+    if (related.length >= 2) out.push({ person, companies: related });
+  }
+  return out;
+}
+
+function withCompanyVariantNotes(body, variants) {
+  if (!body || !variants.length) return body;
+  const lines = body.split("\n");
+  const notes = ["", "⚠️ 同一個名字記在不同公司，請確認"];
+  for (const v of variants.slice(0, 6)) notes.push(`${v.person}：${v.companies.join("／")}`);
+  if (variants.length > 6) notes.push(`⋯⋯ 還有 ${variants.length - 6} 位`);
+  /*
+    附上可以直接照打的指令。公司名先帶最長的那個（通常寫到廠區、最具體），不對就自己改。
+    公司寫法一模一樣的幾個人併成一句（西莉拉、農塔那一起離境就是這樣）。
+  */
+  const first = variants[0];
+  const same = variants.filter(v => v.companies.slice().sort().join("|") === first.companies.slice().sort().join("|"));
+  const longest = first.companies.reduce((a, b) => ([...b].length > [...a].length ? b : a));
+  notes.push(`同一人就打「!公司 ${same.map(v => v.person).join("、")} ${longest}」`);
+  return [lines[0], ...notes, ...lines.slice(1)].join("\n");
+}
+
+/**
+ * !公司 西莉拉 大成柳營肉廠　／　!公司 西莉拉、農塔那 大成柳營肉廠
+ *
+ * 人說了算：把這個人記在「寫法相關的公司」（大成、大成柳營）或沒寫公司底下的記錄，
+ * 全部改成指定的公司，改完撞在一起的（同一件事記了兩筆）合併成一筆（留哪筆見 pickSurvivor）。
+ * 公司名完全無關的不動 —— 善德也有一個西莉拉的話，那是另一個人。
+ */
+async function handleCompanyCommand({ gid, replyToken, rest }) {
+  const m = /^(\S+)\s+(\S+)$/.exec(String(rest || "").normalize("NFKC").trim());
+  if (!m) return replyText(replyToken, "用法：!公司 名字 公司名\n例：!公司 西莉拉 大成柳營肉廠");
+  const people = m[1].split(/[、,+]/).map(s => s.trim()).filter(Boolean);
+  const company = m[2];
+  const st = getScheduleState(gid);
+
+  let moved = 0, merged = 0;
+  const unknown = [];
+  for (const person of people) {
+    const mine = [...st.items].filter(([, v]) => v.person === person);
+    if (!mine.length) { unknown.push(person); continue; }
+    for (const [k, v] of mine) {
+      if (v.company === company || (v.company && !companiesRelated(v.company, company))) continue;
+      st.items.delete(k);
+      let next = { ...v, company };
+      const key = scheduleItemKey(next);
+      const hit = st.items.get(key);
+      if (hit) {
+        const [newer, older] = pickSurvivor(hit, next);
+        next = { ...fillFromOlder(newer, older), company };
+        const t = [newer, older].find(x => x.category === "開票期限" && x.ticketedAt && x.startDate === next.startDate);
+        if (t && !next.ticketedAt) { next.ticketedAt = t.ticketedAt; next.ticketedBy = t.ticketedBy || null; }
+        merged++;
+      }
+      st.items.set(key, next);
+      moved++;
+    }
+    await rememberWorker(gid, person, { company });
+  }
+  // 同一天的航班一筆寫「班機」、一筆寫「出境」，改完公司就是同一班
+  merged += mergeExistingFlightDuplicates(st.items);
+  if (moved) await persistSchedule(gid);
+
+  const lines = [];
+  if (moved) lines.push(`✅ ${people.filter(p => !unknown.includes(p)).join("、")} 的記錄改成「${company}」` +
+    (merged ? `，重複的 ${merged} 筆已合併` : ""));
+  else if (people.length > unknown.length) lines.push(`${people.filter(p => !unknown.includes(p)).join("、")} 的記錄本來就是「${company}」，或是記在不相關的公司底下，沒有改`);
+  if (unknown.length) lines.push(`找不到 ${unknown.join("、")} 的記錄`);
+  console.log("🏭 !公司：", gid, people.join("、"), company, `改 ${moved} 筆、併 ${merged} 筆`);
+  return replyText(replyToken, lines.join("\n"));
 }
 
 function mergeCompanylessDuplicates(items) {
@@ -5231,10 +5348,44 @@ function pruneExpired(itemsObj, todayYMD) {
   const kept = new Map();
   let dropped = 0;
   for (const [k, v] of Object.entries(itemsObj || {})) {
-    if (v?.endDate && v.endDate >= todayYMD) kept.set(k, v);
+    if (v?.endDate && (v.endDate >= todayYMD || isOverdueTicketing(v, todayYMD))) kept.set(k, v);
     else dropped++;
   }
   return [kept, dropped];
+}
+
+/** 開票期限已經過了、還沒看到開票，而且還在提醒期內（見 TICKET_OVERDUE_KEEP_DAYS） */
+function isOverdueTicketing(v, todayYMD) {
+  return v?.category === "開票期限" && !v.ticketedAt && Boolean(v.endDate) &&
+    v.endDate < todayYMD && daysBetween(v.endDate, todayYMD) <= TICKET_OVERDUE_KEEP_DAYS;
+}
+
+/**
+ * 彙整要列的，和另外放在最上面提醒的。
+ *   ・開好票的開票期限：不列（已經不用做什麼了；通知書上的最後開票日照樣印得出來）
+ *   ・過了期限還沒看到開票的：不混在日期清單裡，抽出來放最上面
+ */
+function splitForDigest(items, todayYMD) {
+  const visible = new Map();
+  const overdue = [];
+  for (const [k, v] of items) {
+    if (v.category === "開票期限" && v.ticketedAt) continue;
+    if (isOverdueTicketing(v, todayYMD)) { overdue.push(v); continue; }
+    if (v.endDate < todayYMD) continue;
+    visible.set(k, v);
+  }
+  return { visible, overdue: overdue.sort(sortByStart) };
+}
+
+function withOverdueTickets(body, overdue) {
+  if (!body || !overdue.length) return body;
+  const lines = body.split("\n");
+  const notes = ["", "🔴 開票期限過了，還沒看到開票"];
+  for (const v of overdue.slice(0, 8)) notes.push(`${formatDisplayDate(v.startDate)}　${formatSubject(v)}`);
+  if (overdue.length > 8) notes.push(`⋯⋯ 還有 ${overdue.length - 8} 筆`);
+  const name = overdue.find(v => v.person)?.person || "名字";
+  notes.push(`開好了請打「${name} 已開票」`, "沒開的話，訂位可能已被取消");
+  return [lines[0], ...notes, ...lines.slice(1)].join("\n");
 }
 
 /* ── 彙整排版 ──────────────────────────────────────────── */
@@ -5351,24 +5502,6 @@ function formatDateHead(ymd, currentYear = null, withYear = false) {
  * 細節不能一起併掉：併完只剩一行，但兩個事項可能各有各的細節，
  * 所以細節仍然各自列在續行，只有同時存在多個時才標上是哪一項的。
  */
-/**
- * 彙整顯示用：同一個人的公司名統一成最長的那個寫法。
- * 「大成-西莉拉 開票期限」和「大成柳營肉廠-西莉拉 結算」是同一個人，
- * 名字不統一的話，下面「好幾個人併一行」也併不起來。只改顯示，不動存的資料。
- */
-function withCanonicalCompanies(list) {
-  const best = new Map();
-  for (const it of list) {
-    if (!it.person || !it.company) continue;
-    const cur = best.get(it.person);
-    if (!cur || (companiesCompatible(cur, it.company) && it.company.length > cur.length)) best.set(it.person, it.company);
-  }
-  return list.map(it => {
-    const b = it.person && it.company ? best.get(it.person) : null;
-    return b && b !== it.company && companiesCompatible(b, it.company) ? { ...it, company: b } : it;
-  });
-}
-
 /**
  * 好幾個人同一天同一件事併成一行：「大成柳營肉廠-西莉拉、農塔那 出境」。
  * 兩個工人一起離境時，最後工作日、開票期限、結算、出境原本各兩行，
@@ -5532,7 +5665,7 @@ function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = t
  * 快到期的那筆混在中間就等於沒提醒到 —— 而「久了會忘記」正是這個功能的目的。
  */
 function buildWeeklyDigest(items, todayYMD, soonDays) {
-  const list = withCanonicalCompanies([...items.values()]).sort(sortByStart);
+  const list = [...items.values()].sort(sortByStart);
   if (list.length === 0) return null;
 
   const thisYear = Number(todayYMD.slice(0, 4));
@@ -5567,7 +5700,7 @@ function buildWeeklyDigest(items, todayYMD, soonDays) {
  * 主體已經在【】標題上，行內就只剩日期和事項，是三種檢視裡最窄的一種。
  */
 function buildPersonDigest(items, todayYMD) {
-  const list = withCanonicalCompanies([...items.values()]);
+  const list = [...items.values()];
   if (list.length === 0) return null;
 
   const bySubject = new Map();
@@ -5632,7 +5765,7 @@ function buildPersonDigest(items, todayYMD) {
  * 依日期排適合當行動清單，依分類排適合盤點「開票期限還有哪幾筆沒處理」。
  */
 function buildMonthlyDigest(items, todayYMD, title = "📋 月底總覽") {
-  const list = withCanonicalCompanies([...items.values()]);
+  const list = [...items.values()];
   if (list.length === 0) return null;
   const thisYear = Number(String(todayYMD || "").slice(0, 4)) || null;
 
@@ -5784,7 +5917,6 @@ async function loadGroupSchedules() {
     migratedTotal += migrateLegacyCategories(items);
     mergedTotal += mergeExistingFlightDuplicates(items);
     mergedTotal += mergeCompanylessDuplicates(items);
-    mergedTotal += mergeCompanyVariantDuplicates(items);
 
     groupSchedules.set(doc.id, {
       items,
@@ -5904,6 +6036,9 @@ async function recordScheduleFromMessage(gid, text, messageId) {
   const raw = await extractScheduleItems(text, todayYMD);
   if (!raw.length) return { changed: 0, people: [] };
 
+  // 判斷「同一家公司不同寫法」要查後台客戶資料（有快取，不會每則都讀）
+  await loadCompanyMaster().catch(e => console.error("客戶資料載入失敗:", e.message));
+
   const st = getScheduleState(gid);
   let changed = 0;
 
@@ -5962,8 +6097,9 @@ async function recordScheduleFromMessage(gid, text, messageId) {
       }
     }
 
-    const folded = foldCompanyVariants(st.items, item);
-    if (folded) console.log(`🏭 公司名寫法不同的舊記錄已取代 ${folded} 筆：`, item.company, item.person, item.category);
+    // 後台登記成同一家、只是寫法不同的舊記錄：由這筆取代（寫法相關但沒登記的不併，見 companiesRelated 上方說明）
+    const folded = foldMasterCompanyVariants(st.items, item);
+    if (folded) console.log(`🏭 同一家公司不同寫法的舊記錄已取代 ${folded} 筆：`, item.company, item.person, item.category);
 
     let key = scheduleItemKey(item);
     if (seenInThisMessage.has(key)) {
@@ -5974,6 +6110,16 @@ async function recordScheduleFromMessage(gid, text, messageId) {
 
     const merged = dropDuplicateFlights(st.items, item);
     if (merged) console.log(`🔀 同一班航班已合併 ${merged} 筆舊紀錄：`, key);
+
+    /*
+      同一個開票期限被重講一次（旅行社貼總表、有人轉貼舊訊息）不代表要重開票，
+      已開票的標記留著；日期不一樣才是新的訂位，要重新等開票。
+    */
+    const prev = st.items.get(key);
+    if (item.category === "開票期限" && prev?.ticketedAt && prev.startDate === item.startDate) {
+      item.ticketedAt = prev.ticketedAt;
+      item.ticketedBy = prev.ticketedBy || null;
+    }
 
     st.items.set(key, item);
     if (item.person) recorded.add(item.person);
@@ -6012,9 +6158,11 @@ function clampDigest(text, total) {
  * 不用 safeReplyOrPush：那支在 reply 失敗時會改用 push，而 push 按群組人數計費，
  * 輕用量一個月只有 200 則，一個 14 人群組的彙整就吃掉 14 則。
  */
-async function sendDigestReply(replyToken, gid, text) {
+async function sendDigestReply(replyToken, gid, text, before = []) {
   try {
-    await client.replyMessage(replyToken, buildTextMessage(text));
+    // before：同一次 reply 要先送的訊息（例如「已開票」的回覆）—— reply token 只能用一次，要一起送
+    const msgs = [...before.filter(Boolean).map(t => buildTextMessage(t)), buildTextMessage(text)];
+    await client.replyMessage(replyToken, msgs.length === 1 ? msgs[0] : msgs);
     return true;
   } catch (e) {
     console.error("彙整 reply 失敗:", gid, e.response?.data || e.message);
@@ -6032,7 +6180,19 @@ async function sendDigestReply(replyToken, gid, text) {
 }
 
 /** 該發就發。回傳是否真的送出了東西 */
-async function maybeSendDigest(gid, replyToken) {
+/**
+ * 彙整標題下面的提醒，由上到下：開票期限過了沒開票 → 名字很像 → 同名不同公司。
+ * 放最上面才不會被長度上限截掉。清單是空的、但還有過期沒開票的，照樣要送。
+ */
+async function decorateDigest(gid, visible, overdue, body) {
+  if (!body && !overdue.length) return null;
+  let out = body || "📋 資料彙整　共 0 筆";
+  out = withCompanyVariantNotes(out, findCompanyVariants(visible));
+  out = withSimilarNameNotes(out, await findSimilarNames(gid, visible).catch(() => []));
+  return withOverdueTickets(out, overdue);
+}
+
+async function maybeSendDigest(gid, replyToken, before = []) {
   if (!replyToken) return false;
 
   const st = getScheduleState(gid);
@@ -6058,11 +6218,11 @@ async function maybeSendDigest(gid, replyToken) {
   const [kept, dropped] = pruneExpired(Object.fromEntries(st.items), todayYMD);
   if (dropped) st.items = kept;
 
-  const total = st.items.size;
-  const pairs = await findSimilarNames(gid, st.items).catch(() => []);
-  const body = withSimilarNameNotes(kind === "monthly"
-    ? buildMonthlyDigest(st.items, todayYMD)
-    : buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS), pairs);
+  const { visible, overdue } = splitForDigest(st.items, todayYMD);
+  const total = visible.size;
+  const body = await decorateDigest(gid, visible, overdue, kind === "monthly"
+    ? buildMonthlyDigest(visible, todayYMD)
+    : buildWeeklyDigest(visible, todayYMD, DIGEST_SOON_DAYS));
 
   /*
     沒有任何項目時不送空彙整，但「這一期」仍然標記成已發，
@@ -6075,7 +6235,7 @@ async function maybeSendDigest(gid, replyToken) {
     return false;
   }
 
-  const ok = await sendDigestReply(replyToken, gid, clampDigest(body, total));
+  const ok = await sendDigestReply(replyToken, gid, clampDigest(body, total), before);
   if (!ok) return false;
 
   if (kind === "monthly") {
@@ -6114,18 +6274,17 @@ async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
     await persistSchedule(gid);
   }
 
-  const total = st.items.size;
-  if (!total) {
+  const { visible, overdue } = splitForDigest(st.items, todayYMD);
+  const total = visible.size;
+  if (!total && !overdue.length) {
     await sendDigestReply(replyToken, gid, "目前沒有記錄到任何行程。");
     return null;
   }
 
-  const pairs = await findSimilarNames(gid, st.items).catch(() => []);
-  const body = withSimilarNameNotes(
-    view === "分類" ? buildMonthlyDigest(st.items, todayYMD, "📋 依分類彙整") :
-    view === "人"   ? buildPersonDigest(st.items, todayYMD) :
-                      buildWeeklyDigest(st.items, todayYMD, DIGEST_SOON_DAYS),
-    pairs);
+  const body = await decorateDigest(gid, visible, overdue,
+    view === "分類" ? buildMonthlyDigest(visible, todayYMD, "📋 依分類彙整") :
+    view === "人"   ? buildPersonDigest(visible, todayYMD) :
+                      buildWeeklyDigest(visible, todayYMD, DIGEST_SOON_DAYS));
 
   await sendDigestReply(replyToken, gid, clampDigest(body, total));
   console.log("📋 手動彙整：", gid, `${total} 筆`, view);
@@ -6362,9 +6521,9 @@ async function downloadLineImage(messageId) {
 const TICKET_PROMPT = `你在看一張機票相關的截圖：可能是行程單（電子機票、訂位確認、登機證），也可能是旅行社列出幾個航班讓人選的報價表。
 
 只輸出 JSON，不要任何說明文字、不要程式碼框：
-{"isTicket":true,"kind":"ticket","passengers":[{"en":"","zh":""}],"baggage":"","hold":false,"holdDeadline":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
+{"isTicket":true,"kind":"ticket","passengers":[{"en":"","zh":""}],"ticketNo":"","baggage":"","hold":false,"holdDeadline":"","flights":[{"date":"YYYY-MM-DD","flightNo":"","depTime":"HH:MM","arrTime":"HH:MM","from":"","to":""}]}
 
-跟機票、航班都無關（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"kind":"","passengers":[],"baggage":"","hold":false,"holdDeadline":"","flights":[]}。
+跟機票、航班都無關（例如一般照片、對話截圖、公告）就輸出 {"isTicket":false,"kind":"","passengers":[],"ticketNo":"","baggage":"","hold":false,"holdDeadline":"","flights":[]}。
 
 kind       "ticket"  ＝ 已經訂好的行程。去程＋回程、或轉機的好幾段，都是同一趟行程的不同段。
                        還沒付款（HOLD）的訂位也算 ticket。
@@ -6373,6 +6532,10 @@ kind       "ticket"  ＝ 已經訂好的行程。去程＋回程、或轉機的�
                        寫著方案一／方案二、Option A／B、「請確認」「請選擇」。
            判斷不了就看方向：從台灣飛出去的有兩班以上，一定是 options（人不會同一趟出境兩次）。
 
+ticketNo   電子機票號碼（Ticket No.／E-ticket No.／票號／Số vé），13 位數字，常寫成 297-2412345678 或 2972412345678。
+           有好幾位旅客就填第一位的。這是「已經開票」的證據，只能照圖上抄。
+           訂位代號（PNR、Booking code、Mã đặt chỗ，6 碼英數字，例如 K7XQ2M）不是票號；
+           圖上沒有 13 碼的票號就留空字串。
 baggage    托運行李限重的公斤數，只要數字，例如 20。
            圖上常寫成 Baggage 20kg、Hành lý 20kg、托運 20KG。
            那是托運的，不要抓手提（7kg）。看不到就留空字串。
@@ -6481,9 +6644,17 @@ function normalizeTicket(raw) {
     .filter(p => p.en)
     .slice(0, 9);
 
+  /*
+    有 13 碼票號、又不是還沒付款的，才算已經開票。
+    只看模型說的 Ticketed 不夠 —— 訂位確認單也常印「Confirmed」，但那只是訂位。
+  */
+  const ticketNo = String(raw.ticketNo || "").replace(/[^\d]/g, "");
+  const ticketed = !hold && ticketNo.length === 13;
+
   return {
     // 只有一位乘客時才填。好幾位黏成一串存成某人的護照名，通知書就印錯了
     passenger: passengers.length === 1 ? passengers[0].en : "",
+    ticketed,
     passengers,
     kind: raw.kind === "options" || looksLikeFlightOptions(flights) ? "options" : "ticket",
     baggage: String(raw.baggage || "").replace(/[^\d]/g, "").slice(0, 3),
@@ -6836,7 +7007,7 @@ async function knownPassport(gid, person) {
  *   ・兩邊都記過英文名、而且不一樣 → 就是兩個人（阮文劉／阮文和），不提醒
  *   ・兩邊英文名一樣 → 幾乎確定是同一人，提醒裡直接講
  *   ・其他（至少一邊沒有英文名）→ 提醒去確認
- * 兩邊都寫了公司、公司又不一樣的也不提醒；其中一邊沒寫公司的照樣比。
+ * 兩邊公司名完全無關的不提醒；寫法相關的（大成／大成柳營肉廠）、其中一邊沒寫公司的照樣比。
  *
  * onlyPerson：只找跟這個人有關的（!通知書 用）。回傳 [{ date, a, b, same }]
  */
@@ -6862,7 +7033,8 @@ async function findSimilarNames(gid, items, { onlyPerson = "" } = {}) {
         const a = people[i], b = people[j];
         if (onlyPerson && a.person !== onlyPerson && b.person !== onlyPerson) continue;
         if (!zhNameClose(a.person, b.person)) continue;
-        if (a.company && b.company && a.company !== b.company) continue;
+        // 公司完全無關才跳過；「大成／大成柳營肉廠」這種可能是同一家，照樣提醒
+        if (a.company && b.company && a.company !== b.company && !companiesRelated(a.company, b.company)) continue;
         const [ea, eb] = [await passport(a.person), await passport(b.person)];
         if (ea && eb && flatPassport(ea) !== flatPassport(eb)) continue;
         found.push({ date, a: a.person, b: b.person, same: Boolean(ea && eb) });
@@ -6889,6 +7061,8 @@ function withSimilarNameNotes(body, pairs) {
  * 三個入口（說明後到、說明先到、打 !通知書 時）共用。
  */
 async function settleMergedTicket(gid, { ticket, person, company }) {
+  // 電子機票（有票號）＝已開票：這個人的開票期限不用再提醒
+  if (ticket.ticketed) markTicketed(getScheduleState(gid).items, v => v.person === person, null);
   await persistSchedule(gid);
   await rememberWorker(gid, person, { englishName: passportFor(ticket, person), company });
   const pend = await loadPendingTickets(gid);
@@ -7386,6 +7560,8 @@ async function commitTicket(gid, ticket, caption, messageId) {
 
   const st = await getScheduleState(gid);
   for (const it of items) st.items.set(scheduleItemKey(it), it);
+  // 電子機票（有票號）＝已開票：這個人的開票期限不用再提醒
+  if (ticket.ticketed) markTicketed(st.items, v => v.person === caption.person, messageId);
   await persistSchedule(gid, st);
 
   /*
@@ -7529,9 +7705,208 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     [`🎫 讀到機票${passengersText(t) ? `　${passengersText(t)}` : ""}`, ...legs,
      ...(t.hold
        ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書", ...holdDeadlineLines(t.holdDeadline)]
-       : [])].join("\n"));
+       : []),
+     // 有票號就是已開票；對到人之後，那個人的開票期限就不再提醒
+     ...(t.ticketed ? ["✅ 有電子機票號碼，算已開票"] : [])].join("\n"));
 }
 
+
+/* ── 開票 ─────────────────────────────────────────────────
+   旅行社報「機票費＋開票期限」之後，要等工廠點頭才開票。過了期限沒開票，
+   航空公司會把訂位取消 —— 所以開票期限要提醒，開好了就不要再提醒。
+
+   怎麼知道開好了（任一種）：
+     1. 群組裡講：「西莉拉 已開票」「西莉拉、農塔那開好票了」「票開好了」
+        ——名字要對得上記過的人；或直接「回覆」旅行社那則報價訊息打「已開票」
+     2. 貼電子機票：圖上有 13 碼的票號（297-2412345678 這種）才算，
+        只有訂位代號、或還沒付款（HOLD）的不算
+   開好了之後：那個人的開票期限不再列進彙整，還沒確定的航班改成確定。
+   說錯了打「西莉拉 還沒開票」改回來。
+
+   期限過了還沒看到上面任一種，彙整最上面會用紅點列出來（見 withOverdueTickets）。
+*/
+
+/**
+ * 一句話是在說「開好票了」、「還沒開票」，還是都不是。
+ * 「開票」這兩個字在群組裡大多是別的意思，所以先把那些用法拿掉再看：
+ *   開票期限／開票日／最後開票日／開票前…　　講期限
+ *   請開票／可以開票了／確認開票／要開票了…　　叫人去開，還沒開
+ *   開票了嗎／有沒有開票／是否已開票　　　　　　在問
+ */
+function ticketingSignal(clause) {
+  // 「發票開好了」「支票開了」講的不是機票
+  const s = String(clause || "").normalize("NFKC").replace(/\s+/g, "")
+    .replace(/發票|支票|本票|匯票|收據|車票|門票|彩票|股票|投票|選票/g, "");
+  if (!/[開出]/.test(s) || !/票/.test(s)) return null;
+  if (/嗎|[?？]|有沒有|是否|了沒/.test(s)) return null;
+
+  const noDeadline = s.replace(/(最後)?[開出]票(期限|日期?|時間|前|後|時|費)/g, "");
+  if (/(還沒有?|尚未|沒有?|未)[開出]好?機?票/.test(noDeadline)) return "undo";
+  // 「已經（幫她）開票」：前面有「已」就不會是叫人去開
+  if (/(已經?|都)(幫忙?|幫[她他妳你我們]{1,2})?[開出]好?機?票/.test(noDeadline)) return "done";
+
+  const noRequest = noDeadline.replace(
+    /(不|別|先別|等|待|準備|要|會|再|請|麻煩|幫忙|幫我|可以|確認|同意|能|需要?|記得)先?[開出]好?機?票了?/g, "");
+  if (/[開出]好機?票|票(已經?|都)?[開出](好|了)|[開出]票(了|完成|完畢|好了|成功)|完成[開出]票/.test(noRequest)) {
+    return "done";
+  }
+  return null;
+}
+
+/** 整則訊息拆成幾句，各自判斷（「西莉拉已開票，農塔那還沒開票」兩句意思相反） */
+function ticketingClauses(text) {
+  return String(text || "").split(/[，,。；;！!\n]+/)
+    .map(c => c.trim()).filter(Boolean)
+    .map(c => ({ text: c, signal: ticketingSignal(c) }));
+}
+
+/**
+ * 訊息裡講到的是記錄裡的哪幾個人。
+ *   ・中文名：記錄裡的名字整個出現在訊息裡（長的先比，「阮文劉」不會同時算到「文劉」）
+ *   ・護照英文名：全名都出現，或出現的那個字只有這個人有（NGUYEN 這種大姓不算數）
+ */
+async function peopleMentioned(gid, items, text) {
+  const t = String(text || "").normalize("NFKC");
+  const persons = [...new Set([...items.values()].map(v => v.person).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  const found = [];
+  for (const p of persons) {
+    if (t.includes(p) && !found.some(f => f.includes(p))) found.push(p);
+  }
+
+  const words = new Set(flatPassport(t).split(" ").filter(w => w.length >= 3));
+  if (words.size) {
+    const passports = [];
+    for (const p of persons) {
+      const en = flatPassport(await knownPassport(gid, p));
+      if (en) passports.push([p, en.split(" ").filter(Boolean)]);
+    }
+    const owners = new Map();
+    for (const [p, toks] of passports) for (const w of toks) {
+      if (!owners.has(w)) owners.set(w, new Set());
+      owners.get(w).add(p);
+    }
+    for (const [p, toks] of passports) {
+      if (found.includes(p)) continue;
+      const all = toks.every(w => words.has(w));
+      const unique = toks.some(w => w.length >= 4 && words.has(w) && owners.get(w).size === 1);
+      if (all || unique) found.push(p);
+    }
+  }
+  return found;
+}
+
+/** 標成已開票：開票期限不再提醒、還沒確定的航班改成確定。match(v) 決定哪幾筆 */
+function markTicketed(items, match, messageId, todayYMD = taipeiYMD()) {
+  const res = { deadlines: [], upgraded: [] };
+  for (const [k, v] of [...items]) {
+    if (!match(v)) continue;
+    if (v.category === "開票期限" && !v.ticketedAt) {
+      items.set(k, { ...v, ticketedAt: Date.now(), ticketedBy: messageId || null });
+      res.deadlines.push(v);
+    } else if (FLIGHT_CATEGORIES.has(v.category) && v.status === "planned" && v.endDate >= todayYMD) {
+      items.set(k, { ...v, status: "confirmed", updatedAt: Date.now() });
+      res.upgraded.push(v);
+    }
+  }
+  return res;
+}
+
+/** 改回還沒開票（說錯、或旅行社說還沒開） */
+function unmarkTicketed(items, match) {
+  const undone = [];
+  for (const [k, v] of [...items]) {
+    if (!match(v) || v.category !== "開票期限" || !v.ticketedAt) continue;
+    const { ticketedAt: _a, ticketedBy: _b, ...rest } = v;
+    items.set(k, rest);
+    undone.push(v);
+  }
+  return undone;
+}
+
+function ticketedAck(res) {
+  const changed = [...res.deadlines, ...res.upgraded];
+  const who = [...new Set(changed.map(formatSubject))];
+  const many = who.length > 1;
+  const lines = [`✅ ${who.join("、")} 已開票`];
+  for (const v of res.deadlines) {
+    lines.push(`・${many ? formatSubject(v) + " " : ""}開票期限 ${formatDisplayDate(v.startDate)} 不再提醒`);
+  }
+  for (const v of res.upgraded) {
+    lines.push(`・${many ? formatSubject(v) + " " : ""}${v.category} ${formatDisplayDate(v.startDate)} 改成已確定`);
+  }
+  const name = changed.find(v => v.person)?.person;
+  if (res.deadlines.length && name) lines.push(`（說錯了打「${name} 還沒開票」）`);
+  return [...new Set(lines)].join("\n");
+}
+
+/**
+ * 訊息有講開票的話，標記並回傳要回覆的那句話；沒講到開票就回 null。
+ * recorded：這則訊息剛好也記到的人（「西莉拉 已開票 12/26 TG633」這種帶日期的）
+ */
+async function handleTicketingMessage(gid, { text, quotedMessageId, messageId, recorded = [] }) {
+  const clauses = ticketingClauses(text);
+  const kinds = new Set(clauses.map(c => c.signal).filter(Boolean));
+  if (!kinds.size) return null;
+
+  const st = getScheduleState(gid);
+  const todayYMD = taipeiYMD();
+  /*
+    整則只有一種意思：名字可能跟「已開票」不在同一行（名字一行、已開票一行），整則一起找。
+    兩種意思都有：一句一句配，那句講到誰就是誰。
+  */
+  const groups = kinds.size === 1
+    ? [{ signal: [...kinds][0], text, quoted: quotedMessageId || null }]
+    : clauses.filter(c => c.signal).map(c => ({ signal: c.signal, text: c.text, quoted: null }));
+
+  const done = { deadlines: [], upgraded: [] };
+  const undone = [];
+  let unresolved = false;
+  for (const g of groups) {
+    const people = new Set(await peopleMentioned(gid, st.items, g.text));
+    if (g.signal === "done" && kinds.size === 1) recorded.forEach(p => people.add(p));
+    // 回覆某則訊息打「已開票」：那則訊息記下的每一筆都算（也包括沒寫名字的「大成 三位工人」）
+    const match = v => people.has(v.person) || Boolean(g.quoted && v.messageId === g.quoted);
+    if (!people.size && !g.quoted) { unresolved = unresolved || g.signal === "done"; continue; }
+    if (g.signal === "done") {
+      const r = markTicketed(st.items, match, messageId, todayYMD);
+      done.deadlines.push(...r.deadlines);
+      done.upgraded.push(...r.upgraded);
+    } else {
+      undone.push(...unmarkTicketed(st.items, match));
+    }
+  }
+
+  const lines = [];
+  if (done.deadlines.length || done.upgraded.length) lines.push(ticketedAck(done));
+  if (undone.length) {
+    lines.push(`↩️ ${[...new Set(undone.map(formatSubject))].join("、")} 改回還沒開票，` +
+      `開票期限 ${[...new Set(undone.map(v => formatDisplayDate(v.startDate)))].join("、")} 會繼續提醒`);
+  }
+  if (lines.length) {
+    await persistSchedule(gid);
+    console.log("🎟️ 開票狀態更新：", gid, lines.join("｜"));
+    return lines.join("\n\n");
+  }
+
+  /*
+    講了「已開票」卻看不出是誰 —— 有在等開票的才問，免得每句閒聊都被接話。
+    不猜：只有一筆在等也不自動算，可能講的是機器人根本沒記到的那張。
+  */
+  if (unresolved) {
+    const waiting = [...st.items.values()]
+      .filter(v => v.category === "開票期限" && !v.ticketedAt &&
+        (v.endDate >= todayYMD || isOverdueTicketing(v, todayYMD)))
+      .sort(sortByStart);
+    if (waiting.length) {
+      const list = waiting.slice(0, 6).map(v => `${formatSubject(v)} ${formatDisplayDate(v.startDate)}`);
+      return [`收到「已開票」，但看不出是哪一位`,
+        `等開票的有：${list.join("、")}${waiting.length > 6 ? "⋯⋯" : ""}`,
+        `請打「名字 已開票」，或回覆旅行社那則訊息打「已開票」`].join("\n");
+    }
+  }
+  return null;
+}
 
 /**
  * 行程群組的訊息入口。
@@ -7539,7 +7914,7 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
  * 順序是「先記錄、後彙整」—— 這樣使用者在週五下午貼的那則，
  * 本身就會出現在同一次送出的彙整裡，不必等下週。
  */
-async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
+async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedMessageId = null }) {
   /*
     「聚隆阮文劉離境班機」這種說明文字本身沒有日期，
     一般的行程抽取會直接忽略它。但它可能是前一張機票圖的說明，
@@ -7557,8 +7932,9 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
     }
   }
 
+  let rec = { changed: 0, people: [] };
   try {
-    const rec = await recordScheduleFromMessage(gid, text, messageId);
+    rec = await recordScheduleFromMessage(gid, text, messageId);
 
     /*
       帶日期的說明（「善德阮蔡懷 116/1/31～2/13 重出班機」）走的是上面這條，
@@ -7585,11 +7961,26 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
   } catch (e) {
     console.error("行程記錄失敗:", gid, e.message);
   }
+
+  /*
+    「西莉拉 已開票」沒有日期，上面的行程抽取不會看它，所以另外判斷（規則見 ticketingSignal）。
+    放在記錄之後：帶日期的「西莉拉 已開票 12/26 TG633」要先把班機記下來，再一起標成已開票。
+  */
+  let ack = null;
   try {
-    await maybeSendDigest(gid, replyToken);
+    ack = await handleTicketingMessage(gid, { text, quotedMessageId, messageId, recorded: rec.people });
+  } catch (e) {
+    console.error("開票狀態更新失敗:", gid, e.message);
+  }
+
+  // reply token 只能用一次：剛好要發彙整，就跟彙整一起送；不然單獨回
+  let sent = false;
+  try {
+    sent = await maybeSendDigest(gid, replyToken, ack ? [ack] : []);
   } catch (e) {
     console.error("行程彙整失敗:", gid, e.message);
   }
+  if (ack && !sent) await replyText(replyToken, ack);
   return null;
 }
 
@@ -7916,6 +8307,13 @@ async function handleEvent(event) {
       return handleNoticeCommand({ gid, replyToken, rest: noticeCmd[1] });
     }
 
+    // !公司 西莉拉 大成柳營肉廠 —— 同一個人記在不同公司寫法底下時，人來決定是哪一家（見 handleCompanyCommand）
+    const companyCmd = rawText.trim().match(/^!公司\s*(.*)$/s);
+    if (companyCmd) {
+      if (!isScheduleGroup(gid)) return null;
+      return handleCompanyCommand({ gid, replyToken, rest: companyCmd[1] });
+    }
+
     if (rawText.trim().startsWith("!")) return null;
 
     /*
@@ -7966,7 +8364,9 @@ async function handleEvent(event) {
         gid,
         replyToken,
         text: rawText,
-        messageId: event.message.id
+        messageId: event.message.id,
+        // 用 LINE 的「回覆」引用某則訊息時才有；拿來對「回覆旅行社報價打已開票」
+        quotedMessageId: event.message.quotedMessageId || null
       });
     }
 
