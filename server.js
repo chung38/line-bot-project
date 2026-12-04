@@ -5198,13 +5198,27 @@ function unifyPersonCompanies(items, person) {
   if (!person) return 0;
   const recs = [...items.values()].filter(v => v.person === person && v.company);
   const names = [...new Set(recs.map(v => v.company))];
-  if (names.length < 2) return 0;
   let changed = 0;
-  for (const g of groupCompanyNames(names)) {
-    if (g.ambiguous) continue;
-    const company = canonicalCompany(g.names, recs);
-    const r = moveRecordsToCompany(items, person, g.names, company);
-    if (r.moved) console.log(`🏭 ${person} 的公司寫法統一成「${company}」（${g.names.join("／")}），改 ${r.moved} 筆、併 ${r.merged} 筆`);
+  if (names.length >= 2) {
+    for (const g of groupCompanyNames(names)) {
+      if (g.ambiguous) continue;
+      const company = canonicalCompany(g.names, recs);
+      const r = moveRecordsToCompany(items, person, g.names, company);
+      if (r.moved) console.log(`🏭 ${person} 的公司寫法統一成「${company}」（${g.names.join("／")}），改 ${r.moved} 筆、併 ${r.merged} 筆`);
+      changed += r.moved;
+    }
+  }
+
+  /*
+    沒寫公司的記錄（「西莉拉、農塔那…提早解約」）：這個人現在只對得到一家公司，就併過去。
+    同一件事新的蓋舊的 —— 後來那則「更正：大成柳營肉廠 西莉拉… 12/24 結算 12/26 離境」
+    會取代先前沒寫公司的 12/21 結算、12/22 離境，彙整上才不會新舊兩套日期並列。
+    對得到兩家以上（兩個同名的人）就不猜，留著讓彙整提醒。
+  */
+  const left = [...new Set([...items.values()].filter(v => v.person === person && v.company).map(v => v.company))];
+  if (left.length === 1 && [...items.values()].some(v => v.person === person && !v.company)) {
+    const r = moveRecordsToCompany(items, person, [""], left[0]);
+    if (r.moved) console.log(`🏭 ${person} 沒寫公司的 ${r.moved} 筆補上「${left[0]}」，併 ${r.merged} 筆`);
     changed += r.moved;
   }
   // 同一天的航班一筆寫「班機」、一筆寫「出境」，公司統一之後就是同一班
@@ -5236,16 +5250,27 @@ function findAmbiguousCompanies(items) {
   return out;
 }
 
-function withAmbiguousCompanyNotes(body, list) {
-  if (!body || !list.length) return body;
-  const lines = body.split("\n");
-  const notes = ["", "⚠️ 分不出是哪一家公司"];
-  for (const a of list.slice(0, 6)) notes.push(`${a.person} 的「${a.vague.join("／")}」是 ${a.options.join("、")} 哪一家？`);
-  if (list.length > 6) notes.push(`⋯⋯ 還有 ${list.length - 6} 位`);
+function ambiguousCompanyNote(list) {
   const first = list[0];
-  notes.push(`打「!公司 ${first.person} ${first.options[0] || "公司名"}」這樣指定`);
-  return [lines[0], ...notes, ...lines.slice(1)].join("\n");
+  return {
+    tone: "amber", title: "分不出是哪一家公司",
+    lines: [...list.slice(0, 6).map(a => `${a.person} 的「${a.vague.join("／")}」是 ${a.options.join("、")} 哪一家？`),
+            ...(list.length > 6 ? [`⋯⋯ 還有 ${list.length - 6} 位`] : [])],
+    hint: [`打「!公司 ${first.person} ${first.options[0] || "公司名"}」這樣指定`]
+  };
 }
+
+/** 記錄裡完全沒有公司的人（「西莉拉、農塔那…提早解約」只寫名字），通知書會找不到公司全名 */
+function findCompanyless(items) {
+  return [...new Set([...items.values()].filter(v => v.person && !v.company).map(v => v.person))];
+}
+
+function companylessNote(people) {
+  const who = people.slice(0, 8).join("、") + (people.length > 8 ? ` 等 ${people.length} 位` : "");
+  return { tone: "amber", title: "沒寫公司", lines: [who],
+    hint: [`打「!公司 ${people.slice(0, 8).join("、")} 公司名」補上`] };
+}
+
 
 /**
  * !公司 阿里 大成柳營肉品　／　!公司 西莉拉、農塔那 大成柳營肉廠
@@ -5455,16 +5480,31 @@ function splitForDigest(items, todayYMD) {
   return { visible, overdue: overdue.sort(sortByStart) };
 }
 
-function withOverdueTickets(body, overdue) {
-  if (!body || !overdue.length) return body;
-  const lines = body.split("\n");
-  const notes = ["", "🔴 開票期限過了，還沒看到開票"];
-  for (const v of overdue.slice(0, 8)) notes.push(`${formatDisplayDate(v.startDate)}　${formatSubject(v)}`);
-  if (overdue.length > 8) notes.push(`⋯⋯ 還有 ${overdue.length - 8} 筆`);
+function overdueNote(overdue) {
   const name = overdue.find(v => v.person)?.person || "名字";
-  notes.push(`開好了請打「${name} 已開票」`, "沒開的話，訂位可能已被取消");
-  return [lines[0], ...notes, ...lines.slice(1)].join("\n");
+  return {
+    tone: "red", title: "開票期限過了，還沒看到開票",
+    lines: [...overdue.slice(0, 8).map(v => `${formatDisplayDate(v.startDate)}　${formatSubject(v)}`),
+            ...(overdue.length > 8 ? [`⋯⋯ 還有 ${overdue.length - 8} 筆`] : [])],
+    hint: [`開好了請打「${name} 已開票」`, "沒開的話，訂位可能已被取消"]
+  };
 }
+
+/*
+  彙整最上面的提醒。每一則是 { tone, title, lines, hint }，
+  文字版和卡片版（Flex）共用同一份內容，只是畫法不同。
+*/
+function noteTextLines(note) {
+  return ["", `${note.tone === "red" ? "🔴" : "⚠️"} ${note.title}`, ...note.lines, ...(note.hint || [])];
+}
+
+/** 把提醒插在文字彙整的標題下面（放最上面才不會被長度上限截掉） */
+function withNotes(body, notes) {
+  if (!body || !notes.length) return body;
+  const lines = body.split("\n");
+  return [lines[0], ...notes.flatMap(noteTextLines), ...lines.slice(1)].join("\n");
+}
+
 
 /* ── 彙整排版 ──────────────────────────────────────────── */
 
@@ -5603,6 +5643,11 @@ function mergeSamePeopleSameEvent(entries) {
     : e);
 }
 
+/** 卡片版要用原始的事項類型配顏色（標籤文字裡已經混了「（未定）」） */
+function catsOf(list) {
+  return list.map(it => ({ category: it.category, planned: it.status === "planned" }));
+}
+
 function mergeSameSubjectSameDay(group) {
   const bySubject = new Map();
 
@@ -5629,7 +5674,7 @@ function mergeSameSubjectSameDay(group) {
     // 「其他」沒有類型可顯示時，拿它的細節當主體後面的說明
     const who = { company: list[0].company || "", person: list[0].person || "" };
     if (!categories.length && details.length === 1) {
-      return { subject, ...who, label: details[0].detail, details: [], span: spanOf(list) };
+      return { subject, ...who, label: details[0].detail, details: [], span: spanOf(list), cats: catsOf(list) };
     }
 
     return {
@@ -5637,7 +5682,8 @@ function mergeSameSubjectSameDay(group) {
       ...who,
       label: categories.join("、"),
       details,
-      span: spanOf(list)
+      span: spanOf(list),
+      cats: catsOf(list)
     };
   });
 }
@@ -6211,6 +6257,8 @@ async function recordScheduleFromMessage(gid, text, messageId) {
     整則記完才做：一則訊息裡可能同時有這個人好幾件事。規則見 companiesCompatible 上方說明。
   */
   for (const person of recorded) unifyPersonCompanies(st.items, person);
+  // 還是沒有公司的人：當場提醒（打的人還在群組裡，最好補）
+  const companyless = [...recorded].filter(p => [...st.items.values()].some(v => v.person === p && !v.company));
 
   if (skipped.length) {
     console.log(`💭 略過還在商量的 ${skipped.length} 筆：`, gid, skipped.join("、"));
@@ -6221,7 +6269,7 @@ async function recordScheduleFromMessage(gid, text, messageId) {
          .map(r => `${r.company || ""}${r.person || ""}/${r.category}/${r.startDate}`).join("、"));
     await persistSchedule(gid);
   }
-  return { changed, people: [...recorded] };
+  return { changed, people: [...recorded], companyless };
 }
 
 /*
@@ -6244,17 +6292,19 @@ function clampDigest(text, total) {
  * 不用 safeReplyOrPush：那支在 reply 失敗時會改用 push，而 push 按群組人數計費，
  * 輕用量一個月只有 200 則，一個 14 人群組的彙整就吃掉 14 則。
  */
-async function sendDigestReply(replyToken, gid, text, before = []) {
+async function sendDigestReply(replyToken, gid, body, before = []) {
+  // body：一段文字，或已經組好的訊息（卡片）。before：同一次 reply 要先送的訊息（例如「已開票」的回覆）——
+  // reply token 只能用一次，要一起送；一次最多 5 則
+  const main = typeof body === "string" ? [buildTextMessage(body)] : body;
+  const msgs = [...before.filter(Boolean).map(t => buildTextMessage(t)), ...main].slice(0, 5);
   try {
-    // before：同一次 reply 要先送的訊息（例如「已開票」的回覆）—— reply token 只能用一次，要一起送
-    const msgs = [...before.filter(Boolean).map(t => buildTextMessage(t)), buildTextMessage(text)];
     await client.replyMessage(replyToken, msgs.length === 1 ? msgs[0] : msgs);
     return true;
   } catch (e) {
     console.error("彙整 reply 失敗:", gid, e.response?.data || e.message);
     if (DIGEST_ALLOW_PUSH) {
       try {
-        await client.pushMessage(gid, buildTextMessage(text));
+        await client.pushMessage(gid, msgs.length === 1 ? msgs[0] : msgs);
         console.warn("⚠️ 彙整改用 push 送出，已計入 LINE 額度:", gid);
         return true;
       } catch (e2) {
@@ -6265,17 +6315,275 @@ async function sendDigestReply(replyToken, gid, text, before = []) {
   }
 }
 
-/** 該發就發。回傳是否真的送出了東西 */
 /**
- * 彙整標題下面的提醒，由上到下：開票期限過了沒開票 → 名字很像 → 分不出是哪一家公司。
- * 放最上面才不會被長度上限截掉。清單是空的、但還有過期沒開票的，照樣要送。
+ * 彙整最上面的提醒，由上到下：開票期限過了沒開票 → 沒寫公司 → 名字很像 → 分不出是哪一家公司。
  */
-async function decorateDigest(gid, visible, overdue, body) {
-  if (!body && !overdue.length) return null;
-  let out = body || "📋 資料彙整　共 0 筆";
-  out = withAmbiguousCompanyNotes(out, findAmbiguousCompanies(visible));
-  out = withSimilarNameNotes(out, await findSimilarNames(gid, visible).catch(() => []));
-  return withOverdueTickets(out, overdue);
+async function digestNotes(gid, visible, overdue) {
+  const notes = [];
+  if (overdue.length) notes.push(overdueNote(overdue));
+  const companyless = findCompanyless(visible);
+  if (companyless.length) notes.push(companylessNote(companyless));
+  const pairs = await findSimilarNames(gid, visible).catch(() => []);
+  if (pairs.length) notes.push(similarNameNote(pairs));
+  const ambiguous = findAmbiguousCompanies(visible);
+  if (ambiguous.length) notes.push(ambiguousCompanyNote(ambiguous));
+  return notes;
+}
+
+/* ── 彙整卡片（Flex Message）────────────────────────────────
+   文字版在手機上很擠：一行只放得下十幾個字，日期、公司、名字、班機全擠在一起往下折，
+   LINE 又會把日期和時間自動變成藍色底線連結。卡片版可以自己排：
+     ・左邊一欄日期（今天用橘色標出來），右邊是那天的事
+     ・名字一行粗體；事項用有顏色的小標籤（出境藍、入境綠、開票期限紅、未定橘）
+     ・公司和班機細節放第二行灰字；沒寫公司的直接標「沒寫公司」
+     ・提醒放在最上面的色塊
+   LINE 規定一張卡片的 JSON 最多 30 KB，一次回覆最多 5 則，所以內容多時拆成好幾張往下接；
+   五張還放不下（大約兩百筆以上）就退回文字版。
+   文字版沒有拿掉：「!彙整 文字」可以拿到能複製的版本。
+*/
+const DIGEST_FLEX = process.env.DIGEST_FLEX !== "false";
+const FLEX_BUBBLE_MAX_BYTES = 28000;   // LINE 上限 30 KB，留一點餘裕
+
+const FLEX_COLOR = {
+  brand: "#1F5F4A", brandSub: "#CFE6DC", ink: "#1F2328", sub: "#6B7280", faint: "#9AA0A6",
+  line: "#ECEDEF", today: "#C2410C"
+};
+const FLEX_TAG = {
+  出境: ["#1D4ED8", "#E8EFFE"], 班機: ["#1D4ED8", "#E8EFFE"], 返鄉: ["#1D4ED8", "#E8EFFE"],
+  入境: ["#047857", "#E3F5EC"],
+  開票期限: ["#B91C1C", "#FDEAEA"], 失聯: ["#B91C1C", "#FDEAEA"],
+  結算: ["#6D28D9", "#F0E9FE"],
+  驗證: ["#0E7490", "#E0F3F6"], 承接: ["#0E7490", "#E0F3F6"],
+  期滿: ["#9A3412", "#FDEEE3"], 轉出到期: ["#9A3412", "#FDEEE3"], 滿年資: ["#9A3412", "#FDEEE3"]
+};
+const FLEX_TAG_PLANNED = ["#B45309", "#FEF3C7"];
+const FLEX_TAG_OTHER = ["#4B5563", "#F1F2F4"];
+const FLEX_NOTE = { red: ["#B91C1C", "#FDECEC"], amber: ["#B45309", "#FEF6E4"] };
+
+const fxText = (text, o = {}) => ({ type: "text", text: String(text || " "), ...o });
+const fxBox = (layout, contents, o = {}) => ({ type: "box", layout, contents, ...o });
+const fxSep = () => ({ type: "separator", color: FLEX_COLOR.line });
+
+function flexTag(text, [fg, bg]) {
+  // 外面再包一層：橫排裡的子元件會被撐成整行高，標籤底色就變成一長條
+  return fxBox("vertical", [
+    fxBox("vertical", [fxText(text, { size: "xxs", weight: "bold", color: fg, align: "center" })],
+      { backgroundColor: bg, cornerRadius: "4px", paddingStart: "6px", paddingEnd: "6px", paddingTop: "2px", paddingBottom: "2px" })
+  ], { flex: 0 });
+}
+
+/**
+ * 這件事要掛哪些標籤：每個事項類型一個，各自的顏色；還沒訂好的那一個換成橘色「・未定」。
+ * 「結算、驗證、出境（未定）」以前整串一個橘色標籤，看起來像三件都未定。
+ */
+function flexTagsOf(e, mode) {
+  const cats = [];
+  for (const c of e.cats || []) {
+    if (!c.category || c.category === "其他") continue;
+    const hit = cats.find(x => x.category === c.category);
+    if (hit) hit.planned = hit.planned || c.planned; else cats.push({ ...c });
+  }
+  if (mode !== "all") return cats.some(c => c.planned) ? [["未定", FLEX_TAG_PLANNED]] : [];
+  if (!cats.length) return e.label ? [[e.label, FLEX_TAG_OTHER]] : [];
+  return cats.map(c => c.planned ? [`${c.category}・未定`, FLEX_TAG_PLANNED] : [c.category, FLEX_TAG[c.category] || FLEX_TAG_OTHER]);
+}
+
+/** 一件事：第一行名字＋標籤，第二行公司和細節 */
+function flexEntry(e, { tags = "all", personView = false } = {}) {
+  const title = personView
+    ? (e.label || "（事項）").replace(/（未定）/g, "")
+    : (e.people?.length > 1 ? e.people.join("、") : (e.person || e.company || "（未標示）"));
+  const tagList = flexTagsOf(e, personView ? "planned" : tags);
+
+  const row = [fxText(title, { size: "sm", weight: "bold", color: FLEX_COLOR.ink, wrap: true, flex: 1 })];
+  // 一個標籤放名字右邊；好幾個就在名字下面排一排，名字才不會被擠到只剩兩個字寬
+  if (tagList.length === 1) row.push(flexTag(...tagList[0]));
+
+  const span = e.span
+    ? `${e.span.alternative ? "或" : "至"} ${formatDateHead(e.span.endDate, null, false).replace(/（.）$/, "")}`
+    : "";
+  const details = (e.details || []).map(d => (e.details.length > 1 && d.cat ? `${d.cat.replace(/（未定）/g, "")}：` : "") + d.detail);
+  const spans = [];
+  if (!personView) {
+    if (e.person && e.company) spans.push({ type: "span", text: e.company });
+    else if (e.person) spans.push({ type: "span", text: "沒寫公司", color: FLEX_TAG_PLANNED[0], weight: "bold" });
+  }
+  for (const t of [span, ...details].filter(Boolean)) {
+    spans.push({ type: "span", text: spans.length ? `・${t}` : t });
+  }
+
+  const box = [fxBox("horizontal", row, { spacing: "sm" })];
+  if (tagList.length > 1) {
+    box.push(fxBox("horizontal", [...tagList.map(t => flexTag(...t)), fxBox("vertical", [], { flex: 1 })], { spacing: "xs" }));
+  }
+  if (spans.length) box.push({ type: "text", text: " ", contents: spans, size: "xs", color: FLEX_COLOR.sub, wrap: true });
+  return fxBox("vertical", box, { spacing: "xs" });
+}
+
+/** 一天：左邊日期欄，右邊那天的事 */
+function flexDateGroup(date, entries, todayYMD, opts) {
+  const d = new Date(date + "T00:00:00Z");
+  const isToday = date === todayYMD;
+  // 依日期的那份有月份標題（2027年1月），年份不用再印；分類、依人的那兩份沒有，跨年要印
+  const otherYear = opts.showYear && d.getUTCFullYear() !== Number(String(todayYMD).slice(0, 4));
+  const color = isToday ? FLEX_COLOR.today : FLEX_COLOR.ink;
+  const left = fxBox("vertical", [
+    fxText(`${d.getUTCMonth() + 1}/${d.getUTCDate()}`, { size: "sm", weight: "bold", color }),
+    fxText(isToday ? "今天" : `週${WD_SHORT[d.getUTCDay()]}`, { size: "xxs", color: isToday ? FLEX_COLOR.today : FLEX_COLOR.faint }),
+    ...(otherYear ? [fxText(String(d.getUTCFullYear()), { size: "xxs", color: FLEX_COLOR.faint })] : [])
+  ], { width: "48px", flex: 0 });
+  const right = fxBox("vertical", entries.map(e => flexEntry(e, opts)), { flex: 1, spacing: "md" });
+  return fxBox("horizontal", [left, right], { spacing: "md", paddingTop: "md", paddingBottom: "md" });
+}
+
+function flexSectionTitle(title, accent) {
+  return fxBox("vertical", [fxText(title, { size: "sm", weight: "bold", color: accent ? FLEX_COLOR.today : FLEX_COLOR.brand })],
+    { paddingTop: "lg", paddingBottom: "xs" });
+}
+
+function flexNote(note) {
+  const [fg, bg] = FLEX_NOTE[note.tone] || FLEX_NOTE.amber;
+  return fxBox("vertical", [
+    fxText(`${note.tone === "red" ? "🔴" : "⚠️"} ${note.title}`, { size: "xs", weight: "bold", color: fg, wrap: true }),
+    ...note.lines.map(l => fxText(l, { size: "xs", color: FLEX_COLOR.ink, wrap: true })),
+    ...(note.hint || []).map(l => fxText(l, { size: "xxs", color: FLEX_COLOR.sub, wrap: true }))
+  ], { backgroundColor: bg, cornerRadius: "8px", paddingAll: "10px", spacing: "xs", margin: "md" });
+}
+
+/** 依日期分組，同一天裡同一個人／同一批人的事併好（跟文字版同一套規則） */
+function dateGroupsOf(list) {
+  const byDate = new Map();
+  for (const it of [...list].sort(sortByStart)) {
+    if (!byDate.has(it.startDate)) byDate.set(it.startDate, []);
+    byDate.get(it.startDate).push(it);
+  }
+  return [...byDate].map(([date, group]) => ({ date, entries: mergeSamePeopleSameEvent(mergeSameSubjectSameDay(group)) }));
+}
+
+/**
+ * 三種檢視共用的骨架：[{ title, accent, groups:[{date, entries}] }]
+ *   date　 7 天內（橘色）＋之後依月份
+ *   分類　 依事項類型
+ *   人　　 依人（同一個人的事集中在一段）
+ */
+function digestSections(view, items, todayYMD) {
+  const list = [...items.values()];
+  if (view === "分類") {
+    const byCat = new Map();
+    for (const it of list) {
+      if (!byCat.has(it.category)) byCat.set(it.category, []);
+      byCat.get(it.category).push(it);
+    }
+    const order = SCHEDULE_CATEGORIES.filter(c => byCat.has(c));
+    for (const c of byCat.keys()) if (!order.includes(c)) order.push(c);
+    return order.map(c => ({ title: c, groups: dateGroupsOf(byCat.get(c)) }));
+  }
+  if (view === "人") {
+    const bySubject = new Map();
+    for (const it of list) {
+      const k = formatSubject(it);
+      if (!bySubject.has(k)) bySubject.set(k, []);
+      bySubject.get(k).push(it);
+    }
+    const first = g => g.reduce((m, x) => (x.startDate < m ? x.startDate : m), "9999");
+    return [...bySubject].sort((a, b) => first(a[1]).localeCompare(first(b[1])) || a[0].localeCompare(b[0], "zh-Hant"))
+      .map(([title, g]) => ({ title, groups: dateGroupsOf(g) }));
+  }
+  const soon = list.filter(it => daysBetween(todayYMD, it.startDate) <= DIGEST_SOON_DAYS);
+  const later = list.filter(it => daysBetween(todayYMD, it.startDate) > DIGEST_SOON_DAYS);
+  const sections = [];
+  if (soon.length) sections.push({ title: `${DIGEST_SOON_DAYS} 天內`, accent: true, groups: dateGroupsOf(soon) });
+  const byMonth = new Map();
+  for (const it of later) {
+    const [y, m] = it.startDate.split("-").map(Number);
+    const k = `${y}年${m}月`;
+    if (!byMonth.has(k)) byMonth.set(k, []);
+    byMonth.get(k).push(it);
+  }
+  for (const [k, g] of byMonth) sections.push({ title: k, groups: dateGroupsOf(g) });
+  return sections;
+}
+
+const FLEX_TITLES = { date: "資料彙整", 分類: "依分類彙整", 人: "依人彙整", monthly: "月底總覽" };
+
+/**
+ * 組成要回覆的卡片。放不進 slots 則（回覆最多 5 則，扣掉前面要先送的）就回 null，呼叫端改送文字版。
+ */
+function buildDigestFlex(view, items, notes, todayYMD, { slots = 5, title } = {}) {
+  const total = items.size;
+  const sections = digestSections(view === "monthly" ? "分類" : view, items, todayYMD);
+  const opts = { tags: view === "分類" || view === "monthly" ? "planned" : "all", personView: view === "人", showYear: view !== "date" };
+  const name = title || FLEX_TITLES[view] || "資料彙整";
+
+  const header = (cont) => fxBox("vertical", [
+    fxText(cont ? `${name}（續）` : name, { size: cont ? "md" : "lg", weight: "bold", color: "#FFFFFF" }),
+    ...(cont ? [] : [fxText(`共 ${total} 筆・${formatDateHead(todayYMD)}`, { size: "xs", color: FLEX_COLOR.brandSub })])
+  ], { backgroundColor: FLEX_COLOR.brand, paddingAll: cont ? "10px" : "14px", paddingStart: "16px" });
+
+  const bubbles = [];
+  let body = notes.map(flexNote);
+  let cont = false;
+  const size = () => Buffer.byteLength(JSON.stringify(body));
+  const flush = () => {
+    bubbles.push({ type: "bubble", size: "giga", header: header(cont),
+      body: fxBox("vertical", body.length ? body : [fxText("（沒有資料）", { size: "sm", color: FLEX_COLOR.sub })],
+        { paddingAll: "14px", paddingTop: "4px" }) });
+    body = []; cont = true;
+  };
+
+  for (const sec of sections) {
+    let titled = false;
+    sec.groups.forEach((g, i) => {
+      const parts = [];
+      if (!titled) parts.push(flexSectionTitle(sec.title, sec.accent), fxSep());
+      else if (i > 0 || body.length) parts.push(fxSep());
+      parts.push(flexDateGroup(g.date, g.entries, todayYMD, opts));
+      const add = Buffer.byteLength(JSON.stringify(parts));
+      if (body.length && size() + add > FLEX_BUBBLE_MAX_BYTES) {
+        flush();
+        // 換新卡片：段落標題再印一次，不然看不出這幾天屬於哪一段
+        parts.splice(0, parts.length, flexSectionTitle(sec.title + (titled ? "（續）" : ""), sec.accent), fxSep(),
+          flexDateGroup(g.date, g.entries, todayYMD, opts));
+      }
+      body.push(...parts);
+      titled = true;
+    });
+  }
+  if (body.length || !bubbles.length) flush();
+
+  if (bubbles.length > slots) return null;
+  if (bubbles.some(b => Buffer.byteLength(JSON.stringify(b)) > 30000)) return null;
+  const soon = view === "date" ? sections.find(x => x.accent) : null;
+  const soonCount = soon ? soon.groups.reduce((n, g) => n + g.entries.length, 0) : 0;
+  const alt = `📋 ${name}　共 ${total} 筆` + (soonCount ? `（${DIGEST_SOON_DAYS} 天內 ${soonCount} 件）` : "") +
+    (notes.length ? `　${notes.map(n => n.title).join("／")}` : "");
+  return bubbles.map((b, i) => ({ type: "flex", altText: (i ? `${alt}（續 ${i + 1}）` : alt).slice(0, 400), contents: b }));
+}
+
+/** 文字版（「!彙整 文字」、或卡片放不下時） */
+function buildDigestText(view, items, notes, todayYMD) {
+  const total = items.size;
+  const body =
+    view === "monthly" ? buildMonthlyDigest(items, todayYMD) :
+    view === "分類"     ? buildMonthlyDigest(items, todayYMD, "📋 依分類彙整") :
+    view === "人"       ? buildPersonDigest(items, todayYMD) :
+                          buildWeeklyDigest(items, todayYMD, DIGEST_SOON_DAYS);
+  return clampDigest(withNotes(body || "📋 資料彙整　共 0 筆", notes), total);
+}
+
+/** 要回覆的訊息：預設卡片，放不下或指定文字版就回文字。沒東西可列回 null */
+function buildDigestMessages(view, items, notes, todayYMD, { slots = 5, text = false } = {}) {
+  if (!items.size && !notes.length) return null;
+  if (DIGEST_FLEX && !text) {
+    try {
+      const flex = buildDigestFlex(view, items, notes, todayYMD, { slots });
+      if (flex) return flex;
+      console.warn("📋 彙整卡片放不下，改送文字版");
+    } catch (e) {
+      console.error("📋 彙整卡片組不出來，改送文字版:", e.message);
+    }
+  }
+  return [buildTextMessage(buildDigestText(view, items, notes, todayYMD))];
 }
 
 async function maybeSendDigest(gid, replyToken, before = []) {
@@ -6306,9 +6614,9 @@ async function maybeSendDigest(gid, replyToken, before = []) {
 
   const { visible, overdue } = splitForDigest(st.items, todayYMD);
   const total = visible.size;
-  const body = await decorateDigest(gid, visible, overdue, kind === "monthly"
-    ? buildMonthlyDigest(visible, todayYMD)
-    : buildWeeklyDigest(visible, todayYMD, DIGEST_SOON_DAYS));
+  const notes = await digestNotes(gid, visible, overdue);
+  const body = buildDigestMessages(kind === "monthly" ? "monthly" : "date", visible, notes, todayYMD,
+    { slots: 5 - before.filter(Boolean).length });
 
   /*
     沒有任何項目時不送空彙整，但「這一期」仍然標記成已發，
@@ -6321,7 +6629,7 @@ async function maybeSendDigest(gid, replyToken, before = []) {
     return false;
   }
 
-  const ok = await sendDigestReply(replyToken, gid, clampDigest(body, total), before);
+  const ok = await sendDigestReply(replyToken, gid, body, before);
   if (!ok) return false;
 
   if (kind === "monthly") {
@@ -6367,12 +6675,10 @@ async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
     return null;
   }
 
-  const body = await decorateDigest(gid, visible, overdue,
-    view === "分類" ? buildMonthlyDigest(visible, todayYMD, "📋 依分類彙整") :
-    view === "人"   ? buildPersonDigest(visible, todayYMD) :
-                      buildWeeklyDigest(visible, todayYMD, DIGEST_SOON_DAYS));
+  const notes = await digestNotes(gid, visible, overdue);
+  const body = buildDigestMessages(view === "文字" ? "date" : view, visible, notes, todayYMD, { text: view === "文字" });
 
-  await sendDigestReply(replyToken, gid, clampDigest(body, total));
+  await sendDigestReply(replyToken, gid, body);
   console.log("📋 手動彙整：", gid, `${total} 筆`, view);
   return null;
 }
@@ -7131,16 +7437,18 @@ async function findSimilarNames(gid, items, { onlyPerson = "" } = {}) {
 }
 
 /** 彙整標題下面插一段提醒（三種檢視都適用；放最上面才不會被長度上限截掉） */
-function withSimilarNameNotes(body, pairs) {
-  if (!body || !pairs.length) return body;
-  const lines = body.split("\n");
-  const notes = ["", "⚠️ 名字很像，請確認是不是同一人"];
-  for (const p of pairs.slice(0, 6)) {
-    notes.push(`${formatDisplayDate(p.date)}　${p.a}／${p.b}${p.same ? "（英文名一樣，應該是同一人）" : ""}`);
-  }
-  if (pairs.length > 6) notes.push(`⋯⋯ 還有 ${pairs.length - 6} 組`);
-  return [lines[0], ...notes, ...lines.slice(1)].join("\n");
+function similarNameNote(pairs) {
+  return {
+    tone: "amber", title: "名字很像，請確認是不是同一人",
+    lines: [...pairs.slice(0, 6).map(p => `${formatDisplayDate(p.date)}　${p.a}／${p.b}${p.same ? "（英文名一樣，應該是同一人）" : ""}`),
+            ...(pairs.length > 6 ? [`⋯⋯ 還有 ${pairs.length - 6} 組`] : [])]
+  };
 }
+
+function withSimilarNameNotes(body, pairs) {
+  return pairs.length ? withNotes(body, [similarNameNote(pairs)]) : body;
+}
+
 
 /**
  * 併完之後的收尾：存檔、記住護照英文名和公司、把這張票從待配對清掉。
@@ -7811,7 +8119,7 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
    開好了之後：那個人的開票期限不再列進彙整，還沒確定的航班改成確定。
    說錯了打「西莉拉 還沒開票」改回來。
 
-   期限過了還沒看到上面任一種，彙整最上面會用紅點列出來（見 withOverdueTickets）。
+   期限過了還沒看到上面任一種，彙整最上面會用紅點列出來（見 overdueNote）。
 */
 
 /**
@@ -8020,7 +8328,7 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedM
     }
   }
 
-  let rec = { changed: 0, people: [] };
+  let rec = { changed: 0, people: [], companyless: [] };
   try {
     rec = await recordScheduleFromMessage(gid, text, messageId);
 
@@ -8061,14 +8369,24 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedM
     console.error("開票狀態更新失敗:", gid, e.message);
   }
 
+  /*
+    只寫名字、沒寫公司（而且之前也沒記過這個人的公司）：當場提醒。
+    打的人還在群組裡，這時候補最省事；之後的訊息有寫公司也會自動補上。
+  */
+  const companyless = rec.companyless || [];
+  const missing = companyless.length
+    ? `⚠️ ${companyless.join("、")} 沒寫公司\n是哪一家？打「!公司 ${companyless.join("、")} 公司名」`
+    : null;
+  const before = [ack, missing].filter(Boolean);
+
   // reply token 只能用一次：剛好要發彙整，就跟彙整一起送；不然單獨回
   let sent = false;
   try {
-    sent = await maybeSendDigest(gid, replyToken, ack ? [ack] : []);
+    sent = await maybeSendDigest(gid, replyToken, before);
   } catch (e) {
     console.error("行程彙整失敗:", gid, e.message);
   }
-  if (ack && !sent) await replyText(replyToken, ack);
+  if (before.length && !sent) await replyText(replyToken, before.join("\n\n"));
   return null;
 }
 
@@ -8368,13 +8686,13 @@ async function handleEvent(event) {
     }
 
     /*
-      !彙整 —— 手動提早列出行程，!彙整 分類 則依事項類型分組。
+      !彙整 —— 手動提早列出行程（卡片）。!彙整 分類／!彙整 人 換排法，!彙整 文字 拿可以複製的文字版。
 
       只在行程群組有效，其他群組保持安靜（跟其他指令在錯的場合一樣），
       而且必須排在下面那行「! 開頭就 return」之前 —— 排在後面的話
       指令會被那行吃掉，永遠進不到這裡。
     */
-    const digestCmd = rawText.trim().match(/^!彙整\s*(分類|人)?$/);
+    const digestCmd = rawText.trim().match(/^!彙整\s*(分類|人|文字)?$/);
     if (digestCmd) {
       if (!isScheduleGroup(gid)) return null;
       return sendDigestOnDemand({
