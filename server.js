@@ -5039,30 +5039,24 @@ function scheduleItemKey(item) {
 */
 const LEGACY_CATEGORY_RENAMES = { 去程: "出境", 回程: "入境" };
 
-/**
- * 把「沒有公司」的孤兒記錄併回同一個人有公司的那筆。
- *
- * 成因：第一則寫「善德黃文中…」，改期時只寫「黃文中改訂1/6…」。
- * 鍵是 公司|姓名|類別，所以會變成 善德|黃文中|出境 和 |黃文中|出境 兩筆，
- * 彙整上同一個人出現兩個互相矛盾的日期，而沒有公司的那筆也產不出通知書。
- *
- * 新進來的訊息已經會自己補公司，但先前存壞的要在載入時收拾乾淨，
- * 不然它會一直賴到過期為止。保留比較新的那一筆內容，掛在有公司的鍵底下。
- */
 /*
-  公司名寫法不同時，什麼情況算同一家？
+  公司名寫法不同時，什麼時候算同一家？
 
-  不能用「一個包含另一個」判斷。大成是集團：大成生技、大成柳營肉品、大成柳營土雞…
-  而且同在柳營的幾家，群組裡常常都直接打「大成柳營」。「大成柳營」包含在
-  「大成柳營肉品」裡，也包含在「大成柳營土雞」裡 —— 用包含去併，
-  土雞廠的阿里會被併進肉品廠的阿里，通知書就印成另一家公司。
+  名字一模一樣、公司寫法「合得起來」→ 同一個人，自動併成一筆：
+    ・一個是另一個的簡寫：大成／大成柳營／大成柳營肉廠
+    ・打錯一個字：大城柳營土雞／大成柳營土雞、大成柳營肉品／大成柳營肉廠
+  合不起來的就是兩家：
+    ・差兩個字以上：大成柳營肉品／大成柳營土雞
+    ・差的是編號或方位：台塑一廠／台塑二廠、揚恩A廠／揚恩B廠、XX南廠／XX北廠
+    ・後台客戶資料認得兩邊、而且是不同的兩筆
+  同名但公司合不起來 → 兩個不同的人，各記各的，也不提醒（善德的阿里／聚隆的阿里很正常）。
 
-  所以只有後台客戶資料「明講」是同一家才併：兩個寫法都完全等於同一筆客戶的
-  簡稱／代碼／全名（而且只對到那一筆）。其餘一律分開記，彙整裡再提醒人確認
-  （見 findCompanyVariants）—— 提醒錯了只是多看一行，併錯了是一筆資料不見。
+  只有一種分不出來：「大成柳營」同時合得上這個人的「大成柳營肉品」和「大成柳營土雞」，
+  不知道要併去哪一家 —— 那就不併，彙整提醒人用 !公司 指定（見 findAmbiguousCompanies）。
+  名字有一點不一樣的（西莉拉／西莉菈）不會併，交給 findSimilarNames 提醒。
 */
 
-/** 寫法互相包含、或開頭兩個字一樣（大成／大成柳營肉廠、大成柳營肉品／大成柳營土雞）—— 只拿來提醒，不拿來併 */
+/** 寫法互相包含、或開頭兩個字一樣 —— 名字很像時要不要提醒用的，範圍比 companiesCompatible 寬 */
 function companiesRelated(a, b) {
   const x = normalizeCompanyKey(a), y = normalizeCompanyKey(b);
   if (!x || !y || x === y) return false;
@@ -5070,21 +5064,74 @@ function companiesRelated(a, b) {
   return [...x].slice(0, 2).join("") === [...y].slice(0, 2).join("") && [...x].length >= 2 && [...y].length >= 2;
 }
 
-/** 後台客戶資料裡，簡稱／代碼／全名「完全一樣」而且只有一筆 → 那筆的 id。包含比對不算 */
-function exactCompanyId(name) {
-  const key = normalizeCompanyKey(name);
-  if (!key) return null;
-  const hits = companyMasterDocs
-    .filter(x => x.enabled !== false)
-    .filter(x => ["short", "code", "fullName"].some(f => normalizeCompanyKey(x[f]) === key));
-  return hits.length === 1 ? hits[0].id : null;
+// 這些字不一樣，通常就是不同廠，不能當打錯字
+const PLANT_CODE_CHAR = /[0-9A-Za-z一二三四五六七八九十〇零壹貳參肆伍陸柒捌玖拾甲乙丙丁東西南北]/;
+
+/** 兩個公司寫法講的是同一家（規則見上面） */
+function companiesCompatible(a, b) {
+  const x = normalizeCompanyKey(a), y = normalizeCompanyKey(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+
+  const ra = resolveCompany(a).item, rb = resolveCompany(b).item;
+  if (ra && rb) return ra.id === rb.id;
+
+  const [s, l] = [...x].length <= [...y].length ? [[...x], [...y]] : [[...y], [...x]];
+  if (s.length < 2) return false;
+  if (l.join("").includes(s.join(""))) return true;
+
+  // 打錯一個字：短的跟長的某一段只差一個字，而且差的不是編號（太短的不算，「聚隆廠／聚泰廠」是兩家）
+  if (s.length < 4) return false;
+  for (let i = 0; i + s.length <= l.length; i++) {
+    let diff = 0, code = false;
+    for (let j = 0; j < s.length && diff <= 1; j++) {
+      if (s[j] === l[i + j]) continue;
+      diff++;
+      if (PLANT_CODE_CHAR.test(s[j]) || PLANT_CODE_CHAR.test(l[i + j])) code = true;
+    }
+    if (diff === 1 && !code) return true;
+  }
+  return false;
 }
 
-/** 兩個寫法在後台客戶資料裡是同一筆 */
-function sameCompanyByMaster(a, b) {
-  if (!a || !b || a === b) return false;
-  const x = exactCompanyId(a);
-  return Boolean(x) && x === exactCompanyId(b);
+/**
+ * 一個人名下出現的幾種公司寫法，分成「合得起來的一群一群」。
+ * ambiguous：群裡有兩個彼此合不起來的（大成柳營肉品、大成柳營土雞被「大成柳營」串在一起）
+ */
+function groupCompanyNames(names) {
+  const parent = new Map(names.map(n => [n, n]));
+  const find = n => (parent.get(n) === n ? n : find(parent.get(n)));
+  for (let i = 0; i < names.length; i++) {
+    for (let j = i + 1; j < names.length; j++) {
+      if (companiesCompatible(names[i], names[j])) parent.set(find(names[i]), find(names[j]));
+    }
+  }
+  const groups = new Map();
+  for (const n of names) {
+    const r = find(n);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(n);
+  }
+  return [...groups.values()].filter(g => g.length > 1).map(g => ({
+    names: g,
+    ambiguous: g.some((a, i) => g.some((b, j) => j > i && !companiesCompatible(a, b)))
+  }));
+}
+
+/** 併起來之後用哪個寫法：最長的（寫到廠區、最具體）；一樣長（打錯一個字）就用記錄多的、再來是最近打的 */
+function canonicalCompany(names, recs) {
+  const len = n => [...n].length;
+  const max = Math.max(...names.map(len));
+  const cands = names.filter(n => len(n) === max);
+  if (cands.length === 1) return cands[0];
+  const score = n => {
+    const mine = recs.filter(v => v.company === n);
+    return [mine.length, Math.max(0, ...mine.map(v => v.updatedAt || 0))];
+  };
+  return cands.sort((a, b) => {
+    const [ca, ta] = score(a), [cb, tb] = score(b);
+    return cb - ca || tb - ta;
+  })[0];
 }
 
 /** 同一天的同一件事：新記錄沒寫的欄位用舊記錄補（人打的新內容優先） */
@@ -5113,30 +5160,63 @@ function pickSurvivor(a, b) {
   return (a.updatedAt || 0) >= (b.updatedAt || 0) ? [a, b] : [b, a];
 }
 
-/**
- * 新記錄進來前：同一個人、同一類、後台登記成同一家公司（只是寫法不同）的舊記錄，由新的取代。
- * 跟同一把鍵覆蓋是一樣的意思，只是鍵上的公司名寫法不同。回傳取代了幾筆。
- */
-function foldMasterCompanyVariants(items, item) {
-  if (!item.person || !item.company) return 0;
-  let n = 0;
-  for (const [k, v] of [...items]) {
-    if (v.person !== item.person || v.category !== item.category) continue;
-    if (!sameCompanyByMaster(v.company, item.company)) continue;
-    Object.assign(item, fillFromOlder(item, v));
-    items.delete(k);
-    n++;
-  }
-  return n;
+/** 兩筆講同一件事：留下 pickSurvivor 選的那筆、空欄位用另一筆補，開票標記不能弄丟 */
+function mergeTwoRecords(a, b, company) {
+  const [keep, other] = pickSurvivor(a, b);
+  const next = { ...fillFromOlder(keep, other), company };
+  const t = [keep, other].find(x => x.category === "開票期限" && x.ticketedAt && x.startDate === next.startDate);
+  if (t && !next.ticketedAt) { next.ticketedAt = t.ticketedAt; next.ticketedBy = t.ticketedBy || null; }
+  return next;
 }
 
 /**
- * 同一個名字記在寫法相關、但不能確定是同一家的公司底下 —— 交給人判斷。
- * 例：西莉拉在「大成」和「大成柳營肉廠」各有記錄；可能是同一人寫法詳略不同，
- * 也可能是集團裡兩個廠各有一位西莉拉。後台登記成同一家的不提醒（已經會自己併）。
- * 公司名完全無關的（善德的阿里／聚隆的阿里）是常見的同名，不提醒。
+ * 把一個人記在 targets 這幾種寫法底下的記錄，全部改掛到 company，撞在一起的合併。
+ * 鍵後面如果帶著日期（同一則訊息撞鍵時加的），改名時照樣帶著，免得不同天的兩筆被併掉。
+ * 回傳 { moved, merged }
  */
-function findCompanyVariants(items) {
+function moveRecordsToCompany(items, person, targets, company) {
+  let moved = 0, merged = 0;
+  for (const [k, v] of [...items]) {
+    if (v.person !== person || v.company === company || !targets.includes(v.company)) continue;
+    items.delete(k);
+    const suffix = k.startsWith(scheduleItemKey(v)) ? k.slice(scheduleItemKey(v).length) : "";
+    let next = { ...v, company };
+    const key = scheduleItemKey(next) + suffix;
+    const hit = items.get(key);
+    if (hit) { next = mergeTwoRecords(hit, next, company); merged++; }
+    items.set(key, next);
+    moved++;
+  }
+  return { moved, merged };
+}
+
+/**
+ * 同一個人、公司寫法合得起來的記錄統一成一個寫法（同一件事記成兩筆的順便併掉）。
+ * 新訊息進來、貼機票、開機載入時都會跑。分不出要併去哪一家的那群不動。回傳改了幾筆。
+ */
+function unifyPersonCompanies(items, person) {
+  if (!person) return 0;
+  const recs = [...items.values()].filter(v => v.person === person && v.company);
+  const names = [...new Set(recs.map(v => v.company))];
+  if (names.length < 2) return 0;
+  let changed = 0;
+  for (const g of groupCompanyNames(names)) {
+    if (g.ambiguous) continue;
+    const company = canonicalCompany(g.names, recs);
+    const r = moveRecordsToCompany(items, person, g.names, company);
+    if (r.moved) console.log(`🏭 ${person} 的公司寫法統一成「${company}」（${g.names.join("／")}），改 ${r.moved} 筆、併 ${r.merged} 筆`);
+    changed += r.moved;
+  }
+  // 同一天的航班一筆寫「班機」、一筆寫「出境」，公司統一之後就是同一班
+  if (changed) mergeExistingFlightDuplicates(items);
+  return changed;
+}
+
+/**
+ * 分不出是哪一家的：同一個人有「大成柳營肉品」和「大成柳營土雞」兩筆（兩家合不起來，各算一個人），
+ * 又來一筆「大成柳營」—— 兩家都合得上。回傳 [{ person, vague:[大成柳營], options:[肉品, 土雞] }]
+ */
+function findAmbiguousCompanies(items) {
   const byPerson = new Map();
   for (const it of items.values()) {
     if (!it.person || !it.company) continue;
@@ -5145,80 +5225,78 @@ function findCompanyVariants(items) {
   }
   const out = [];
   for (const [person, set] of byPerson) {
-    const cs = [...set];
-    const related = cs.filter(c => cs.some(d => d !== c && companiesRelated(c, d) && !sameCompanyByMaster(c, d)));
-    if (related.length >= 2) out.push({ person, companies: related });
+    for (const g of groupCompanyNames([...set])) {
+      if (!g.ambiguous) continue;
+      const n = g.names;
+      const vague = n.filter(x => n.some(a => n.some(b => a !== x && b !== x && a !== b &&
+        companiesCompatible(x, a) && companiesCompatible(x, b) && !companiesCompatible(a, b))));
+      out.push({ person, vague, options: n.filter(x => !vague.includes(x)) });
+    }
   }
   return out;
 }
 
-function withCompanyVariantNotes(body, variants) {
-  if (!body || !variants.length) return body;
+function withAmbiguousCompanyNotes(body, list) {
+  if (!body || !list.length) return body;
   const lines = body.split("\n");
-  const notes = ["", "⚠️ 同一個名字記在不同公司，請確認"];
-  for (const v of variants.slice(0, 6)) notes.push(`${v.person}：${v.companies.join("／")}`);
-  if (variants.length > 6) notes.push(`⋯⋯ 還有 ${variants.length - 6} 位`);
-  /*
-    附上可以直接照打的指令。公司名先帶最長的那個（通常寫到廠區、最具體），不對就自己改。
-    公司寫法一模一樣的幾個人併成一句（西莉拉、農塔那一起離境就是這樣）。
-  */
-  const first = variants[0];
-  const same = variants.filter(v => v.companies.slice().sort().join("|") === first.companies.slice().sort().join("|"));
-  const longest = first.companies.reduce((a, b) => ([...b].length > [...a].length ? b : a));
-  notes.push(`同一人就打「!公司 ${same.map(v => v.person).join("、")} ${longest}」`);
+  const notes = ["", "⚠️ 分不出是哪一家公司"];
+  for (const a of list.slice(0, 6)) notes.push(`${a.person} 的「${a.vague.join("／")}」是 ${a.options.join("、")} 哪一家？`);
+  if (list.length > 6) notes.push(`⋯⋯ 還有 ${list.length - 6} 位`);
+  const first = list[0];
+  notes.push(`打「!公司 ${first.person} ${first.options[0] || "公司名"}」這樣指定`);
   return [lines[0], ...notes, ...lines.slice(1)].join("\n");
 }
 
 /**
- * !公司 西莉拉 大成柳營肉廠　／　!公司 西莉拉、農塔那 大成柳營肉廠
+ * !公司 阿里 大成柳營肉品　／　!公司 西莉拉、農塔那 大成柳營肉廠
  *
- * 人說了算：把這個人記在「寫法相關的公司」（大成、大成柳營）或沒寫公司底下的記錄，
- * 全部改成指定的公司，改完撞在一起的（同一件事記了兩筆）合併成一筆（留哪筆見 pickSurvivor）。
- * 公司名完全無關的不動 —— 善德也有一個西莉拉的話，那是另一個人。
+ * 人說了算：這個人記在「合得起來的公司寫法」或沒寫公司底下的記錄，全部改成指定的公司，
+ * 同一件事記了兩筆的合併（留哪筆見 pickSurvivor）。
+ * 合不起來的不動 —— 那是另一家公司的同名的人（大成柳營土雞的阿里不會被搬去肉品廠）。
  */
 async function handleCompanyCommand({ gid, replyToken, rest }) {
   const m = /^(\S+)\s+(\S+)$/.exec(String(rest || "").normalize("NFKC").trim());
-  if (!m) return replyText(replyToken, "用法：!公司 名字 公司名\n例：!公司 西莉拉 大成柳營肉廠");
+  if (!m) return replyText(replyToken, "用法：!公司 名字 公司名\n例：!公司 阿里 大成柳營肉品");
   const people = m[1].split(/[、,+]/).map(s => s.trim()).filter(Boolean);
   const company = m[2];
   const st = getScheduleState(gid);
+  await loadCompanyMaster().catch(() => {});
 
   let moved = 0, merged = 0;
-  const unknown = [];
+  const unknown = [], kept = new Set();
   for (const person of people) {
-    const mine = [...st.items].filter(([, v]) => v.person === person);
+    const mine = [...st.items.values()].filter(v => v.person === person);
     if (!mine.length) { unknown.push(person); continue; }
-    for (const [k, v] of mine) {
-      if (v.company === company || (v.company && !companiesRelated(v.company, company))) continue;
-      st.items.delete(k);
-      let next = { ...v, company };
-      const key = scheduleItemKey(next);
-      const hit = st.items.get(key);
-      if (hit) {
-        const [newer, older] = pickSurvivor(hit, next);
-        next = { ...fillFromOlder(newer, older), company };
-        const t = [newer, older].find(x => x.category === "開票期限" && x.ticketedAt && x.startDate === next.startDate);
-        if (t && !next.ticketedAt) { next.ticketedAt = t.ticketedAt; next.ticketedBy = t.ticketedBy || null; }
-        merged++;
-      }
-      st.items.set(key, next);
-      moved++;
-    }
+    const names = [...new Set(mine.map(v => v.company))];
+    const targets = names.filter(n => n !== company && (!n || companiesCompatible(n, company)));
+    names.filter(n => n && n !== company && !targets.includes(n)).forEach(n => kept.add(n));
+    const r = moveRecordsToCompany(st.items, person, targets, company);
+    moved += r.moved; merged += r.merged;
     await rememberWorker(gid, person, { company });
   }
-  // 同一天的航班一筆寫「班機」、一筆寫「出境」，改完公司就是同一班
   merged += mergeExistingFlightDuplicates(st.items);
   if (moved) await persistSchedule(gid);
 
+  const found = people.filter(p => !unknown.includes(p));
   const lines = [];
-  if (moved) lines.push(`✅ ${people.filter(p => !unknown.includes(p)).join("、")} 的記錄改成「${company}」` +
-    (merged ? `，重複的 ${merged} 筆已合併` : ""));
-  else if (people.length > unknown.length) lines.push(`${people.filter(p => !unknown.includes(p)).join("、")} 的記錄本來就是「${company}」，或是記在不相關的公司底下，沒有改`);
+  if (moved) lines.push(`✅ ${found.join("、")} 的記錄改成「${company}」` + (merged ? `，重複的 ${merged} 筆已合併` : ""));
+  else if (found.length) lines.push(`${found.join("、")} 沒有要改的記錄`);
+  if (kept.size) lines.push(`「${[...kept].join("、")}」跟「${company}」合不起來，當成另一位同名的人，沒有動`);
   if (unknown.length) lines.push(`找不到 ${unknown.join("、")} 的記錄`);
   console.log("🏭 !公司：", gid, people.join("、"), company, `改 ${moved} 筆、併 ${merged} 筆`);
   return replyText(replyToken, lines.join("\n"));
 }
 
+/**
+ * 把「沒有公司」的孤兒記錄併回同一個人有公司的那筆。
+ *
+ * 成因：第一則寫「善德黃文中…」，改期時只寫「黃文中改訂1/6…」。
+ * 鍵是 公司|姓名|類別，所以會變成 善德|黃文中|出境 和 |黃文中|出境 兩筆，
+ * 彙整上同一個人出現兩個互相矛盾的日期，而沒有公司的那筆也產不出通知書。
+ *
+ * 新進來的訊息已經會自己補公司，但先前存壞的要在載入時收拾乾淨，
+ * 不然它會一直賴到過期為止。保留比較新的那一筆內容，掛在有公司的鍵底下。
+ */
 function mergeCompanylessDuplicates(items) {
   const fixes = [];
   for (const [key, v] of items) {
@@ -5895,6 +5973,8 @@ function overdueKeysToSkip(state, now, { weeklyDow, hour, maxPendingDays }) {
 const groupSchedules = new Map(); // gid → { items: Map, lastWeeklyKey, lastMonthlyKey, mode }
 
 async function loadGroupSchedules() {
+  // 判斷兩個公司寫法是不是同一家時會查客戶資料
+  await loadCompanyMaster().catch(e => console.error("客戶資料載入失敗:", e.message));
   const snapshot = await db.collection("groupSchedules").get();
   const now = new Date();
 
@@ -5917,6 +5997,10 @@ async function loadGroupSchedules() {
     migratedTotal += migrateLegacyCategories(items);
     mergedTotal += mergeExistingFlightDuplicates(items);
     mergedTotal += mergeCompanylessDuplicates(items);
+    // 先前存著的「大成／大成柳營肉廠」這種同一人兩種寫法，開機時統一一次
+    for (const person of new Set([...items.values()].map(v => v.person).filter(Boolean))) {
+      mergedTotal += unifyPersonCompanies(items, person);
+    }
 
     groupSchedules.set(doc.id, {
       items,
@@ -6097,10 +6181,6 @@ async function recordScheduleFromMessage(gid, text, messageId) {
       }
     }
 
-    // 後台登記成同一家、只是寫法不同的舊記錄：由這筆取代（寫法相關但沒登記的不併，見 companiesRelated 上方說明）
-    const folded = foldMasterCompanyVariants(st.items, item);
-    if (folded) console.log(`🏭 同一家公司不同寫法的舊記錄已取代 ${folded} 筆：`, item.company, item.person, item.category);
-
     let key = scheduleItemKey(item);
     if (seenInThisMessage.has(key)) {
       key = `${key}|${item.startDate}`;
@@ -6125,6 +6205,12 @@ async function recordScheduleFromMessage(gid, text, messageId) {
     if (item.person) recorded.add(item.person);
     changed++;
   }
+
+  /*
+    同一個人、公司寫法合得起來的（大成／大成柳營肉廠）統一成一個寫法，同一件事記成兩筆的併掉。
+    整則記完才做：一則訊息裡可能同時有這個人好幾件事。規則見 companiesCompatible 上方說明。
+  */
+  for (const person of recorded) unifyPersonCompanies(st.items, person);
 
   if (skipped.length) {
     console.log(`💭 略過還在商量的 ${skipped.length} 筆：`, gid, skipped.join("、"));
@@ -6181,13 +6267,13 @@ async function sendDigestReply(replyToken, gid, text, before = []) {
 
 /** 該發就發。回傳是否真的送出了東西 */
 /**
- * 彙整標題下面的提醒，由上到下：開票期限過了沒開票 → 名字很像 → 同名不同公司。
+ * 彙整標題下面的提醒，由上到下：開票期限過了沒開票 → 名字很像 → 分不出是哪一家公司。
  * 放最上面才不會被長度上限截掉。清單是空的、但還有過期沒開票的，照樣要送。
  */
 async function decorateDigest(gid, visible, overdue, body) {
   if (!body && !overdue.length) return null;
   let out = body || "📋 資料彙整　共 0 筆";
-  out = withCompanyVariantNotes(out, findCompanyVariants(visible));
+  out = withAmbiguousCompanyNotes(out, findAmbiguousCompanies(visible));
   out = withSimilarNameNotes(out, await findSimilarNames(gid, visible).catch(() => []));
   return withOverdueTickets(out, overdue);
 }
@@ -7063,6 +7149,7 @@ function withSimilarNameNotes(body, pairs) {
 async function settleMergedTicket(gid, { ticket, person, company }) {
   // 電子機票（有票號）＝已開票：這個人的開票期限不用再提醒
   if (ticket.ticketed) markTicketed(getScheduleState(gid).items, v => v.person === person, null);
+  unifyPersonCompanies(getScheduleState(gid).items, person);
   await persistSchedule(gid);
   await rememberWorker(gid, person, { englishName: passportFor(ticket, person), company });
   const pend = await loadPendingTickets(gid);
@@ -7562,6 +7649,7 @@ async function commitTicket(gid, ticket, caption, messageId) {
   for (const it of items) st.items.set(scheduleItemKey(it), it);
   // 電子機票（有票號）＝已開票：這個人的開票期限不用再提醒
   if (ticket.ticketed) markTicketed(st.items, v => v.person === caption.person, messageId);
+  unifyPersonCompanies(st.items, caption.person);
   await persistSchedule(gid, st);
 
   /*
