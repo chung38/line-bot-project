@@ -5040,6 +5040,68 @@ const LEGACY_CATEGORY_RENAMES = { 去程: "出境", 回程: "入境" };
  * 新進來的訊息已經會自己補公司，但先前存壞的要在載入時收拾乾淨，
  * 不然它會一直賴到過期為止。保留比較新的那一筆內容，掛在有公司的鍵底下。
  */
+/**
+ * 兩個公司名講的是同一家：一個包含另一個（大成／大成柳營肉廠）。
+ * 群組裡有人寫簡稱、有人寫到廠區，原本逐字比對就變成兩家公司，
+ * 同一個人同一件事記成兩筆，新的確定記錄也蓋不掉舊的未定記錄。
+ */
+function companiesCompatible(a, b) {
+  const x = normalizeCompanyKey(a), y = normalizeCompanyKey(b);
+  return Boolean(x) && Boolean(y) && (x.includes(y) || y.includes(x));
+}
+function longerCompany(a, b) {
+  return String(b || "").length > String(a || "").length ? b : a;
+}
+
+/** 同一天的同一件事：新記錄沒寫的欄位用舊記錄補（人打的新內容優先） */
+function fillFromOlder(newer, older) {
+  if (newer.startDate !== older.startDate) return newer;
+  const out = { ...newer };
+  for (const f of ["destination", "twAirport", "flightNo", "depTime", "arrTime", "fare", "pickup", "baggage"]) {
+    if (!String(out[f] || "").trim() && older[f]) out[f] = older[f];
+  }
+  return out;
+}
+
+/**
+ * 新記錄進來前：同一個人、同一類、公司名相容但寫法不同的舊記錄，由新的取代。
+ * 跟同一把鍵覆蓋是一樣的意思（新的訊息就是最新狀態），只是鍵上的公司名寫法不同。
+ * 公司名留比較長、比較具體的那個（保留廠區）。回傳合併了幾筆。
+ */
+function foldCompanyVariants(items, item) {
+  if (!item.person || !item.company) return 0;
+  let n = 0;
+  for (const [k, v] of [...items]) {
+    if (v.person !== item.person || v.category !== item.category) continue;
+    if (!v.company || v.company === item.company || !companiesCompatible(v.company, item.company)) continue;
+    Object.assign(item, fillFromOlder(item, v), { company: longerCompany(item.company, v.company) });
+    items.delete(k);
+    n++;
+  }
+  return n;
+}
+
+/** 啟動時：已經存著的「公司名寫法不同」重複記錄合併一次（留新的、公司名留長的） */
+function mergeCompanyVariantDuplicates(items) {
+  let n = 0;
+  for (const [key, v] of [...items]) {
+    if (!items.has(key) || !v.person || !v.company) continue;
+    for (const [k2, v2] of [...items]) {
+      if (k2 === key || !items.has(k2)) continue;
+      if (v2.person !== v.person || v2.category !== v.category || !v2.company) continue;
+      if (v2.company === v.company || !companiesCompatible(v.company, v2.company)) continue;
+      const [newer, older, olderKey] = (v.updatedAt || 0) >= (v2.updatedAt || 0) ? [v, v2, k2] : [v2, v, key];
+      const merged = { ...fillFromOlder(newer, older), company: longerCompany(v.company, v2.company) };
+      items.delete(key); items.delete(k2);
+      items.set(scheduleItemKey(merged), merged);
+      console.log(`🏭 合併公司名寫法不同的重複記錄：${v.company}／${v2.company} ${v.person} ${v.category}`);
+      n++;
+      break;
+    }
+  }
+  return n;
+}
+
 function mergeCompanylessDuplicates(items) {
   const fixes = [];
   for (const [key, v] of items) {
@@ -5289,6 +5351,47 @@ function formatDateHead(ymd, currentYear = null, withYear = false) {
  * 細節不能一起併掉：併完只剩一行，但兩個事項可能各有各的細節，
  * 所以細節仍然各自列在續行，只有同時存在多個時才標上是哪一項的。
  */
+/**
+ * 彙整顯示用：同一個人的公司名統一成最長的那個寫法。
+ * 「大成-西莉拉 開票期限」和「大成柳營肉廠-西莉拉 結算」是同一個人，
+ * 名字不統一的話，下面「好幾個人併一行」也併不起來。只改顯示，不動存的資料。
+ */
+function withCanonicalCompanies(list) {
+  const best = new Map();
+  for (const it of list) {
+    if (!it.person || !it.company) continue;
+    const cur = best.get(it.person);
+    if (!cur || (companiesCompatible(cur, it.company) && it.company.length > cur.length)) best.set(it.person, it.company);
+  }
+  return list.map(it => {
+    const b = it.person && it.company ? best.get(it.person) : null;
+    return b && b !== it.company && companiesCompatible(b, it.company) ? { ...it, company: b } : it;
+  });
+}
+
+/**
+ * 好幾個人同一天同一件事併成一行：「大成柳營肉廠-西莉拉、農塔那 出境」。
+ * 兩個工人一起離境時，最後工作日、開票期限、結算、出境原本各兩行，
+ * 每行前半一模一樣 —— 彙整一長，真正要注意的事就被淹掉了。
+ * 公司、事項、細節、日期區間全部一樣才併；有一點不同就分開列，免得看錯。
+ */
+function mergeSamePeopleSameEvent(entries) {
+  const out = [];
+  const byKey = new Map();
+  for (const e of entries) {
+    if (!e.person) { out.push(e); continue; }
+    const k = JSON.stringify([e.company, e.label, e.details, e.span]);
+    const hit = byKey.get(k);
+    if (hit) { hit.people.push(e.person); continue; }
+    const g = { ...e, people: [e.person] };
+    byKey.set(k, g);
+    out.push(g);
+  }
+  return out.map(e => e.people && e.people.length > 1
+    ? { ...e, subject: e.company ? `${e.company}-${e.people.join("、")}` : e.people.join("、") }
+    : e);
+}
+
 function mergeSameSubjectSameDay(group) {
   const bySubject = new Map();
 
@@ -5313,12 +5416,14 @@ function mergeSameSubjectSameDay(group) {
     }
 
     // 「其他」沒有類型可顯示時，拿它的細節當主體後面的說明
+    const who = { company: list[0].company || "", person: list[0].person || "" };
     if (!categories.length && details.length === 1) {
-      return { subject, label: details[0].detail, details: [], span: spanOf(list) };
+      return { subject, ...who, label: details[0].detail, details: [], span: spanOf(list) };
     }
 
     return {
       subject,
+      ...who,
       label: categories.join("、"),
       details,
       span: spanOf(list)
@@ -5400,7 +5505,7 @@ function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = t
 
     out.push(formatDateHead(date, withMonthHeaders ? null : thisYear, false));
 
-    for (const entry of mergeSameSubjectSameDay(group)) {
+    for (const entry of mergeSamePeopleSameEvent(mergeSameSubjectSameDay(group))) {
       // 結束日不帶年份 —— 上面的日期行已經寫了
       const span = entry.span
         ? `${entry.span.alternative ? "或" : "至"} ${formatDateHead(entry.span.endDate, null, false).replace(/（.）$/, "")}`
@@ -5427,7 +5532,7 @@ function pushDateGroups(out, items, thisYear, withMonthHeaders, showCategory = t
  * 快到期的那筆混在中間就等於沒提醒到 —— 而「久了會忘記」正是這個功能的目的。
  */
 function buildWeeklyDigest(items, todayYMD, soonDays) {
-  const list = [...items.values()].sort(sortByStart);
+  const list = withCanonicalCompanies([...items.values()]).sort(sortByStart);
   if (list.length === 0) return null;
 
   const thisYear = Number(todayYMD.slice(0, 4));
@@ -5462,7 +5567,7 @@ function buildWeeklyDigest(items, todayYMD, soonDays) {
  * 主體已經在【】標題上，行內就只剩日期和事項，是三種檢視裡最窄的一種。
  */
 function buildPersonDigest(items, todayYMD) {
-  const list = [...items.values()];
+  const list = withCanonicalCompanies([...items.values()]);
   if (list.length === 0) return null;
 
   const bySubject = new Map();
@@ -5527,7 +5632,7 @@ function buildPersonDigest(items, todayYMD) {
  * 依日期排適合當行動清單，依分類排適合盤點「開票期限還有哪幾筆沒處理」。
  */
 function buildMonthlyDigest(items, todayYMD, title = "📋 月底總覽") {
-  const list = [...items.values()];
+  const list = withCanonicalCompanies([...items.values()]);
   if (list.length === 0) return null;
   const thisYear = Number(String(todayYMD || "").slice(0, 4)) || null;
 
@@ -5679,6 +5784,7 @@ async function loadGroupSchedules() {
     migratedTotal += migrateLegacyCategories(items);
     mergedTotal += mergeExistingFlightDuplicates(items);
     mergedTotal += mergeCompanylessDuplicates(items);
+    mergedTotal += mergeCompanyVariantDuplicates(items);
 
     groupSchedules.set(doc.id, {
       items,
@@ -5855,6 +5961,9 @@ async function recordScheduleFromMessage(gid, text, messageId) {
         console.log(`🏭 「${item.person}」沒寫公司，沿用先前的「${item.company}」`);
       }
     }
+
+    const folded = foldCompanyVariants(st.items, item);
+    if (folded) console.log(`🏭 公司名寫法不同的舊記錄已取代 ${folded} 筆：`, item.company, item.person, item.category);
 
     let key = scheduleItemKey(item);
     if (seenInThisMessage.has(key)) {
@@ -6798,28 +6907,52 @@ async function settleMergedTicket(gid, { ticket, person, company }) {
  * 日期又跟票上一樣 —— 那多半就是這個人的票。
  * 只有一個人符合才綁；同一天有兩個人要飛就不猜，留給 !通知書 時用英文名分辨。
  */
-async function attachTicketToRecentRecord(gid, ticket, messageId) {
-  const st = await getScheduleState(gid);
-  const since = Date.now() - TICKET_PAIR_WINDOW_MS;
-  const dates = new Set(ticket.flights.map(f => f.date));
-  const recent = [...st.items.values()].filter(x =>
-    FLIGHT_CATEGORIES.has(x.category) && (x.updatedAt || 0) >= since && dates.has(x.startDate));
-  const people = [...new Set(recent.map(x => x.person))];
-  if (people.length !== 1) return null;
+/**
+ * 這張票要配給候選人裡的哪幾位。
+ *
+ * 只有一個候選人：就是他（原本的規則，日期、護照名另外把關）。
+ * 好幾個候選人：一則訊息記了兩個人（「大成-西莉拉+農塔那 12/26 單程離境」）、
+ * 又來一張兩人團票 —— 票上每位乘客都印了中文名時，照中文名一一對；
+ * 沒印中文名就分不出誰是誰，不配。
+ */
+function ticketPeopleFor(ticket, candidates) {
+  const uniq = [...new Set(candidates.filter(Boolean))];
+  if (uniq.length === 1) return uniq;
+  const ps = ticket?.passengers || [];
+  if (!ps.length || !ps.every(p => p.zh)) return [];
+  return uniq.filter(c => ps.some(p => zhNameSimilar(p.zh, c)));
+}
 
-  const person = people[0];
+/** 把票併給一個人（各入口共用）：排除、護照衝突檢查都過了才併。回傳併了幾筆或 null */
+async function mergeTicketForPerson(gid, ticket, person, messageId) {
   if (ticketExcludes(ticket, person) || (ticket.claimed || []).includes(person)) return null;
   if (await passportConflicts(gid, person, passportFor(ticket, person))) return null;
-  const company = recent.find(x => x.company)?.company
-    || [...st.items.values()].find(x => x.person === person && x.company)?.company || "";
+  const st = await getScheduleState(gid);
+  const company = [...st.items.values()].find(x => x.person === person && x.company)?.company || "";
   const n = mergeTicketIntoPerson(st.items, {
     ticket, company, person, todayYMD: taipeiYMD(),
     sourceText: `${company}${person}　機票圖：${passengersText(ticket) || "（無英文名）"}`, messageId
   });
   if (n === null) return null;
   await settleMergedTicket(gid, { ticket, person, company });
-  console.log(`🎫 機票補進剛記的行程：${gid} ${company}-${person} ${n} 筆`);
-  return { person, company, n };
+  console.log(`🎫 機票併給：${gid} ${company}-${person} ${n} 筆`);
+  return n;
+}
+
+async function attachTicketToRecentRecord(gid, ticket, messageId) {
+  const st = await getScheduleState(gid);
+  const since = Date.now() - TICKET_PAIR_WINDOW_MS;
+  const dates = new Set(ticket.flights.map(f => f.date));
+  const recent = [...st.items.values()].filter(x =>
+    FLIGHT_CATEGORIES.has(x.category) && (x.updatedAt || 0) >= since && dates.has(x.startDate));
+  const targets = ticketPeopleFor(ticket, recent.map(x => x.person));
+  if (!targets.length) return null;
+
+  const done = [];
+  for (const person of targets) {
+    if ((await mergeTicketForPerson(gid, ticket, person, messageId)) !== null) done.push(person);
+  }
+  return done.length ? { people: done } : null;
 }
 
 /** 22600 → 22,600。通知書上的金額加千分位比較好讀，也比較不會看錯位數 */
@@ -7439,22 +7572,13 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId }) {
       而且日期要對得上、護照名不能跟這個人已知的衝突，才不會把別人的票安到他身上。
       對不上就把票留著，可能是下一則說明的。
     */
-    if (TICKET_OCR_ENABLED && rec.people.length === 1) {
+    if (TICKET_OCR_ENABLED && rec.people.length >= 1) {
       const pend = await loadPendingTickets(gid);
       const ticket = pend.tickets.length === 1 ? pend.tickets[0] : null;
-      const person = rec.people[0];
-      if (ticket && ticket.kind !== "options" && !ticketExcludes(ticket, person) &&
-          !(ticket.claimed || []).includes(person) &&
-          !(await passportConflicts(gid, person, passportFor(ticket, person)))) {
-        const st = await getScheduleState(gid);
-        const company = [...st.items.values()].find(x => x.person === person && x.company)?.company || "";
-        const n = mergeTicketIntoPerson(st.items, {
-          ticket, company, person, todayYMD: taipeiYMD(),
-          sourceText: `${company}${person}　機票圖：${passengersText(ticket) || "（無英文名）"}`, messageId
-        });
-        if (n !== null) {
-          await settleMergedTicket(gid, { ticket, person, company });
-          console.log(`🎫 機票併進說明：${gid} ${company}-${person} ${n} 筆`);
+      if (ticket && ticket.kind !== "options") {
+        // 一則記了好幾個人時，照票上印的中文名一一配（見 ticketPeopleFor）
+        for (const person of ticketPeopleFor(ticket, rec.people)) {
+          await mergeTicketForPerson(gid, ticket, person, messageId);
         }
       }
     }
