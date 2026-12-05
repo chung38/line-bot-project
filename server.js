@@ -4869,6 +4869,12 @@ company 照填，detail 寫人數，接送時間填 pickup。
         detail「3位工人 01:00-01:30接 RCF5160 吳R 0962022606」、pickup「2026/12/04 01:00-01:30」。
         吳R 是司機，不是工人。
 
+# 被 @ 的人
+「@名字」是在叫群組裡的人（我們的同事、工廠窗口）幫忙處理，不是工人，絕對不要當成 person。
+工人沒寫名字（「工人好像1/14期滿」「他」）就 person 留空字串。
+  例：「@長青馬千惠 工人好像1/14期滿，幫忙看1月初哪天班機比較便宜」
+      → 一筆：company ""、person ""、期滿 2027-01-14。馬千惠是被請去查班機的同事。
+
 # 一則訊息可以有多筆
 同一個人多個日期要拆成多筆，各自給 category。
 
@@ -4934,6 +4940,37 @@ const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
  * 模型會出錯，所以這裡逐欄檢查 —— 日期格式不對、分類不在清單裡、
  * 或者連公司帶姓名都空白的，一律丟掉而不是硬存進去。
  */
+/*
+  被 @ 的人是群組成員（我們的同事、工廠的窗口），不是工人。
+
+  「@長青馬千惠 工人好像1/14期滿，幫忙看1月初哪天班機比較便宜」——
+  這是請馬千惠去處理，工人沒寫名字；模型卻把馬千惠記成要期滿的人。
+  被 @ 過的名字會記在這個群組底下（staffNames），之後沒有 @、直接打名字也認得。
+*/
+
+/** 訊息裡被 @ 的名字：LINE 給的 mention 位置優先，自己打的「@名字」也算 */
+function mentionedNames(text, mentionees = []) {
+  const t = String(text || "");
+  const out = new Set();
+  for (const m of mentionees || []) {
+    if (!m || m.type === "all" || m.isSelf) continue;
+    const seg = t.substr(Number(m.index) || 0, Number(m.length) || 0).replace(/^@/, "").trim();
+    if (seg) out.add(seg);
+  }
+  for (const m of t.matchAll(/@([^\s@，,。:：、!！?？]+)/g)) out.add(m[1]);
+  return [...out].filter(n => [...n].length >= 2).map(n => n.slice(0, 30));
+}
+
+/** 這個「人名」是群組成員：一樣、或是成員顯示名稱的一部分（「馬千惠」在「長青馬千惠」裡） */
+function isStaffName(person, staff = []) {
+  const p = String(person || "").replace(/\s+/g, "");
+  if ([...p].length < 2) return false;
+  return staff.some(n => {
+    const s = String(n || "").replace(/\s+/g, "");
+    return s === p || s.includes(p) || ([...s].length >= 2 && p.includes(s));
+  });
+}
+
 /**
  * 這個「人名」其實是派車的司機。
  *
@@ -4955,17 +4992,22 @@ function looksLikeDriver(person, sourceText) {
   return new RegExp(`(^|[^A-Z])(${PLATE})`).test(t) && new RegExp(`${p}\\s*(${PHONE})`).test(t);
 }
 
-function normalizeScheduleItem(item, todayYMD, sourceText, messageId) {
+function normalizeScheduleItem(item, todayYMD, sourceText, messageId, { staff = [] } = {}) {
   if (!item || typeof item !== "object") return null;
 
   const company = String(item.company || "").trim().slice(0, 40);
   // 模型把司機當成工人時，改成「只有公司」的一筆：那趟派車還是要記，只是不屬於司機
   const rawPerson = String(item.person || "").trim().slice(0, 40);
-  const person = looksLikeDriver(rawPerson, sourceText) ? "" : rawPerson;
-  if (rawPerson && !person) console.log(`🚐 「${rawPerson}」是司機不是工人，不記成人名`);
+  const staffHit = isStaffName(rawPerson, staff);
+  const person = looksLikeDriver(rawPerson, sourceText) || staffHit ? "" : rawPerson;
+  if (rawPerson && !person) console.log(`🚐 「${rawPerson}」是${staffHit ? "群組成員" : "司機"}不是工人，不記成人名`);
 
-  // 公司和姓名都沒有就無法當成「某個人的行程」，也無法去重
-  if (!company && !person) return null;
+  /*
+    公司和姓名都沒有就無法當成「某個人的行程」，丟掉 ——
+    例外是名字被拿掉的那種（「@馬千惠 工人好像1/14期滿」）：講的確實是某個工人的事，
+    只是沒寫是誰，留著讓彙整列成「（沒寫名字）」，不然這件事就不見了。
+  */
+  if (!company && !person && !(rawPerson && staffHit)) return null;
 
   let startDate = String(item.startDate || "").trim();
   let endDate = String(item.endDate || "").trim();
@@ -5529,7 +5571,7 @@ function withNotes(body, notes) {
 /** 「聚隆-黎青松」；缺一邊就只顯示另一邊 */
 function formatSubject(item) {
   if (item.company && item.person) return `${item.company}-${item.person}`;
-  return item.company || item.person || "（未標示）";
+  return item.company || item.person || "（沒寫名字）";
 }
 
 /** 依開始日排序；同一天再依主體名稱，讓每次輸出的順序一致 */
@@ -6036,6 +6078,26 @@ function overdueKeysToSkip(state, now, { weeklyDow, hour, maxPendingDays }) {
 */
 const groupSchedules = new Map(); // gid → { items: Map, lastWeeklyKey, lastMonthlyKey, mode }
 
+/**
+ * 已經存著的記錄裡，人名其實是被 @ 的群組成員（那則訊息裡有「@長青馬千惠」）→ 把名字拿掉。
+ * 沒有公司的就變成「（沒寫名字）」的一筆，跟新訊息的處理一樣。回傳改了幾筆
+ */
+function dropStaffAsWorker(items, staffNames = []) {
+  let n = 0;
+  for (const [k, v] of [...items]) {
+    if (!v.person) continue;
+    const staff = [...staffNames, ...mentionedNames(v.sourceText)];
+    if (!isStaffName(v.person, staff)) continue;
+    items.delete(k);
+    const next = { ...v, person: "" };
+    const key = scheduleItemKey(next);
+    items.set(key, items.has(key) ? mergeTwoRecords(items.get(key), next, next.company) : next);
+    console.log(`👥 「${v.person}」是群組成員不是工人，從記錄拿掉：${k}`);
+    n++;
+  }
+  return n;
+}
+
 async function loadGroupSchedules() {
   // 判斷兩個公司寫法是不是同一家時會查客戶資料
   await loadCompanyMaster().catch(e => console.error("客戶資料載入失敗:", e.message));
@@ -6065,12 +6127,15 @@ async function loadGroupSchedules() {
     for (const person of new Set([...items.values()].map(v => v.person).filter(Boolean))) {
       mergedTotal += unifyPersonCompanies(items, person);
     }
+    const staffNames = Array.isArray(d.staffNames) ? d.staffNames : [];
+    mergedTotal += dropStaffAsWorker(items, staffNames);
 
     groupSchedules.set(doc.id, {
       items,
       lastWeeklyKey: d.lastWeeklyKey || lastPassedWeekly(now, DIGEST_WEEKLY_DOW, DIGEST_HOUR),
       lastMonthlyKey: d.lastMonthlyKey || lastPassedMonthly(now, DIGEST_HOUR).key,
-      mode: d.mode || "auto"
+      mode: d.mode || "auto",
+      staffNames
     });
   });
 
@@ -6117,6 +6182,7 @@ async function persistSchedule(gid) {
       lastWeeklyKey: st.lastWeeklyKey,
       lastMonthlyKey: st.lastMonthlyKey,
       mode: st.mode,
+      staffNames: st.staffNames || [],
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
   } catch (e) {
@@ -6142,7 +6208,7 @@ function isScheduleGroup(gid) {
 }
 
 /** 呼叫模型抽出行程項目。失敗一律回空陣列 —— 這個功能不該讓訊息處理中斷 */
-async function extractScheduleItems(text, todayYMD) {
+async function extractScheduleItems(text, todayYMD, staff = []) {
   try {
     const res = await axios.post(
       "https://api.openai.com/v1/chat/completions",
@@ -6154,6 +6220,8 @@ async function extractScheduleItems(text, todayYMD) {
           : {}),
         messages: [
           { role: "system", content: buildScheduleExtractPrompt(todayYMD) },
+          ...(staff.length ? [{ role: "system", content:
+            `這個群組的成員（我們的同事、工廠窗口），不是工人，person 絕對不能填他們：${staff.join("、")}` }] : []),
           { role: "user", content: text }
         ]
       },
@@ -6177,12 +6245,26 @@ async function extractScheduleItems(text, todayYMD) {
  * 全程安靜，不回任何訊息 —— 使用者要的是「久了會忘記」的提醒，
  * 不是每則訊息都被機器人覆述一遍。
  */
-async function recordScheduleFromMessage(gid, text, messageId) {
+async function recordScheduleFromMessage(gid, text, messageId, { mentionees = [] } = {}) {
   if (!looksLikeScheduleMessage(text)) return { changed: 0, people: [] };
 
+  // 被 @ 的人記起來：這次的、以前在這個群組被 @ 過的，都不是工人
+  const st0 = getScheduleState(gid);
+  const mentioned = mentionedNames(text, mentionees);
+  const known = st0.staffNames || [];
+  const fresh = mentioned.filter(n => !known.includes(n));
+  if (fresh.length) {
+    st0.staffNames = [...known, ...fresh].slice(-50);
+    console.log("👥 記下群組成員：", gid, fresh.join("、"));
+  }
+  const staff = st0.staffNames || [];
+
   const todayYMD = taipeiYMD();
-  const raw = await extractScheduleItems(text, todayYMD);
-  if (!raw.length) return { changed: 0, people: [] };
+  const raw = await extractScheduleItems(text, todayYMD, staff);
+  if (!raw.length) {
+    if (fresh.length) await persistSchedule(gid);
+    return { changed: 0, people: [] };
+  }
 
   // 判斷「同一家公司不同寫法」要查後台客戶資料（有快取，不會每則都讀）
   await loadCompanyMaster().catch(e => console.error("客戶資料載入失敗:", e.message));
@@ -6220,7 +6302,7 @@ async function recordScheduleFromMessage(gid, text, messageId) {
       continue;
     }
 
-    const item = normalizeScheduleItem(r, todayYMD, text, messageId);
+    const item = normalizeScheduleItem(r, todayYMD, text, messageId, { staff });
     if (!item) continue;
 
     /*
@@ -6424,7 +6506,7 @@ function flexTagsOf(e, mode) {
 function flexEntry(e, { tags = "all", personView = false } = {}) {
   const title = personView
     ? (e.label || "（事項）").replace(/（未定）/g, "")
-    : (e.people?.length > 1 ? e.people.join("、") : (e.person || e.company || "（未標示）"));
+    : (e.people?.length > 1 ? e.people.join("、") : (e.person || e.company || "（沒寫名字）"));
   const tagList = flexTagsOf(e, personView ? "planned" : tags);
 
   const row = [fxText(title, { size: "sm", weight: "bold", color: FLEX_COLOR.ink, wrap: true, flex: 1 })];
@@ -6438,7 +6520,7 @@ function flexEntry(e, { tags = "all", personView = false } = {}) {
   const spans = [];
   if (!personView) {
     if (e.person && e.company) spans.push({ type: "span", text: e.company });
-    else if (e.person) spans.push({ type: "span", text: "沒寫公司", color: FLEX_TAG_PLANNED[0], weight: "bold" });
+    else if (e.person || !e.company) spans.push({ type: "span", text: "沒寫公司", color: FLEX_TAG_PLANNED[0], weight: "bold" });
   }
   for (const t of [span, ...details].filter(Boolean)) {
     spans.push({ type: "span", text: spans.length ? `・${t}` : t });
@@ -8524,7 +8606,7 @@ async function handleTicketingMessage(gid, { text, quotedMessageId, messageId, r
  * 順序是「先記錄、後彙整」—— 這樣使用者在週五下午貼的那則，
  * 本身就會出現在同一次送出的彙整裡，不必等下週。
  */
-async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedMessageId = null }) {
+async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedMessageId = null, mentionees = [] }) {
   /*
     「聚隆阮文劉離境班機」這種說明文字本身沒有日期，
     一般的行程抽取會直接忽略它。但它可能是前一張機票圖的說明，
@@ -8544,7 +8626,7 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedM
 
   let rec = { changed: 0, people: [], companyless: [] };
   try {
-    rec = await recordScheduleFromMessage(gid, text, messageId);
+    rec = await recordScheduleFromMessage(gid, text, messageId, { mentionees });
 
     /*
       帶日期的說明（「善德阮蔡懷 116/1/31～2/13 重出班機」）走的是上面這條，
@@ -8986,7 +9068,9 @@ async function handleEvent(event) {
         text: rawText,
         messageId: event.message.id,
         // 用 LINE 的「回覆」引用某則訊息時才有；拿來對「回覆旅行社報價打已開票」
-        quotedMessageId: event.message.quotedMessageId || null
+        quotedMessageId: event.message.quotedMessageId || null,
+        // 被 @ 的人是群組成員，不能被當成工人記下來（見 mentionedNames）
+        mentionees: event.message.mention?.mentionees || []
       });
     }
 
