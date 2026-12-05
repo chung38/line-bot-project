@@ -6389,7 +6389,8 @@ const FLEX_TAG = {
 };
 const FLEX_TAG_PLANNED = ["#B45309", "#FEF3C7"];
 const FLEX_TAG_OTHER = ["#4B5563", "#F1F2F4"];
-const FLEX_NOTE = { red: ["#B91C1C", "#FDECEC"], amber: ["#B45309", "#FEF6E4"] };
+const FLEX_NOTE = { red: ["#B91C1C", "#FDECEC"], amber: ["#B45309", "#FEF6E4"], green: ["#047857", "#E6F4EC"] };
+const FLEX_NOTE_ICON = { red: "🔴", amber: "⚠️", green: "✅" };
 
 const fxText = (text, o = {}) => ({ type: "text", text: String(text || " "), ...o });
 const fxBox = (layout, contents, o = {}) => ({ type: "box", layout, contents, ...o });
@@ -6475,7 +6476,7 @@ function flexSectionTitle(title, accent) {
 function flexNote(note) {
   const [fg, bg] = FLEX_NOTE[note.tone] || FLEX_NOTE.amber;
   return fxBox("vertical", [
-    fxText(`${note.tone === "red" ? "🔴" : "⚠️"} ${note.title}`, { size: "xs", weight: "bold", color: fg, wrap: true }),
+    fxText(`${FLEX_NOTE_ICON[note.tone] || "⚠️"} ${note.title}`, { size: "xs", weight: "bold", color: fg, wrap: true }),
     ...note.lines.map(l => fxText(l, { size: "xs", color: FLEX_COLOR.ink, wrap: true })),
     ...(note.hint || []).map(l => fxText(l, { size: "xxs", color: FLEX_COLOR.sub, wrap: true }))
   ], { backgroundColor: bg, cornerRadius: "8px", paddingAll: "10px", spacing: "xs", margin: "md" });
@@ -7789,6 +7790,97 @@ function endOfTaipeiDay(ymd, plusDays = 0) {
  * 再輸出第二次，除非日期有更新」）；變了就換新的，舊連結同時失效。
  */
 /**
+ * 送一張卡片；LINE 不收（格式被退回）時 reply token 還沒用掉，改送文字版。
+ * card 是 null（組不出來）就直接送文字。
+ */
+async function replyCard(replyToken, card, text) {
+  if (!card || !DIGEST_FLEX) return replyText(replyToken, text);
+  try {
+    await client.replyMessage(replyToken, card);
+  } catch (e) {
+    console.error("⚠️ 卡片 reply 失敗，改送文字:", e.response?.data || e.message);
+    await replyText(replyToken, text);
+  }
+  return null;
+}
+
+/** 卡片裡一段航班：左邊日期欄（不是今年就加民國年），右邊班機號＋出境／入境標籤，下一行路線和時間 */
+function flexLegRow(ymd, cat, flightNo, dep, arr, from, to, todayYMD = taipeiYMD()) {
+  const d = new Date(ymd + "T00:00:00Z");
+  const otherYear = d.getUTCFullYear() !== Number(String(todayYMD).slice(0, 4));
+  const left = fxBox("vertical", [
+    fxText(`${d.getUTCMonth() + 1}/${d.getUTCDate()}`, { size: "sm", weight: "bold", color: FLEX_COLOR.ink }),
+    fxText(`週${WD_SHORT[d.getUTCDay()]}`, { size: "xxs", color: FLEX_COLOR.faint }),
+    ...(otherYear ? [fxText(`${d.getUTCFullYear() - 1911}年`, { size: "xxs", color: FLEX_COLOR.faint })] : [])
+  ], { width: "48px", flex: 0 });
+  const route = [from, to].filter(Boolean).join(" → ");
+  const time = [dep, arr].filter(Boolean).join("-") || "（無時間）";
+  const head = [fxText(flightNo || "（無班機號）", { size: "sm", weight: "bold", color: FLEX_COLOR.ink, flex: 1, wrap: true })];
+  if (cat) head.push(flexTag(cat, FLEX_TAG[cat] || FLEX_TAG_OTHER));
+  const right = fxBox("vertical", [
+    fxBox("horizontal", head, { spacing: "sm" }),
+    fxText([route, time].filter(Boolean).join("・"), { size: "xs", color: FLEX_COLOR.sub, wrap: true })
+  ], { flex: 1, spacing: "xs" });
+  return fxBox("horizontal", [left, right], { spacing: "md", paddingTop: "md", paddingBottom: "md" });
+}
+
+/** 機場／城市顯示成中文：台灣的機場用「台中／桃園」，國外的用城市名，查不到就照原文 */
+function placeLabel(x) {
+  if (!x) return "";
+  if (isTaiwanAirport(x)) return canonicalTwAirport(x) || x;
+  return airportToCity(x) || x;
+}
+
+/**
+ * 貼機票圖的回覆卡片（跟彙整、通知書同一套樣式）。
+ * options：報價／比價表，還沒選定 —— 標題講清楚「先不記錄」。
+ */
+function buildTicketFlex(t, { options = false, altText = "" } = {}) {
+  const legs = t.flights.map(f => {
+    const cat = isTaiwanAirport(f.from) && !isTaiwanAirport(f.to) ? "出境"
+              : !isTaiwanAirport(f.from) && isTaiwanAirport(f.to) ? "入境" : "";
+    return flexLegRow(f.date, cat, f.flightNo, f.depTime, f.arrTime, placeLabel(f.from), placeLabel(f.to));
+  });
+  const body = [];
+  if (!options) {
+    const pax = (t.passengers || []).length ? t.passengers : (t.passenger ? [{ en: t.passenger, zh: "" }] : []);
+    for (const p of pax) {
+      body.push(fxText(`${p.en || p.zh}${p.en && p.zh ? `（${p.zh}）` : ""}`, { size: "md", weight: "bold", color: FLEX_COLOR.ink, wrap: true }));
+    }
+    if (!pax.length) body.push(fxText("（沒讀到旅客姓名）", { size: "sm", color: FLEX_COLOR.sub }));
+    body.push(fxBox("vertical", [], { margin: "sm" }));
+  }
+  legs.forEach((row, i) => { if (i || body.length) body.push(fxSep()); body.push(row); });
+  if (!options && t.baggage) {
+    body.push(fxSep(), fxBox("horizontal", [
+      fxText("托運行李", { size: "xs", color: FLEX_COLOR.sub, flex: 0 }),
+      fxText(`${t.baggage} 公斤`, { size: "xs", color: FLEX_COLOR.ink, weight: "bold", align: "end", flex: 1 })
+    ], { paddingTop: "md" }));
+  }
+  if (options) {
+    body.push(flexNote({ tone: "amber", title: "還沒選定，先不記錄", lines: ["選好、開票之後再貼機票或打班機訊息就會記"] }));
+  } else if (t.hold) {
+    body.push(flexNote({ tone: "red", title: "還沒付款（HOLD）", lines: ["確認出票前先別發通知書", ...holdDeadlineLines(t.holdDeadline)] }));
+  } else if (t.ticketed) {
+    body.push(flexNote({ tone: "green", title: "有電子機票號碼，算已開票", lines: [] }));
+  }
+
+  const sub = options ? `${t.flights.length} 個選項` :
+    `${(t.passengers || []).length > 1 ? `${t.passengers.length} 位旅客・` : ""}${t.flights.length} 段航班`;
+  return {
+    type: "flex", altText: altText.slice(0, 1500),
+    contents: {
+      type: "bubble", size: FLEX_BUBBLE_SIZE,
+      header: fxBox("vertical", [
+        fxText(options ? "航班選項" : "讀到機票", { size: "lg", weight: "bold", color: "#FFFFFF" }),
+        fxText(sub, { size: "xs", color: FLEX_COLOR.brandSub })
+      ], { backgroundColor: FLEX_COLOR.brand, paddingAll: "14px", paddingStart: "16px" }),
+      body: fxBox("vertical", body, { paddingAll: "16px", paddingTop: "12px" })
+    }
+  };
+}
+
+/**
  * !通知書 的回覆卡片，跟彙整同一套樣式：
  *   綠色標題（國家・單程／來回）→ 姓名、英文名、公司 → 一段一段的班機（左邊日期欄、班機號＋出境／入境標籤）
  *   → 開票期限、接機、機票費 → 要注意的事（橘色框）→ 「打開通知書」按鈕。
@@ -7796,22 +7888,8 @@ function endOfTaipeiDay(ymd, plusDays = 0) {
  */
 function buildNoticeFlex({ nat, kind, f, out, back, name, englishName, notes, url, expiry, reused, altText }) {
   if (!/^https?:\/\//.test(url || "")) return null;
-  const leg = (ymd, cat, flightNo, dep, arr, from, to) => {
-    const d = new Date(ymd + "T00:00:00Z");
-    const left = fxBox("vertical", [
-      fxText(`${d.getUTCMonth() + 1}/${d.getUTCDate()}`, { size: "sm", weight: "bold", color: FLEX_COLOR.ink }),
-      fxText(`週${WD_SHORT[d.getUTCDay()]}`, { size: "xxs", color: FLEX_COLOR.faint }),
-      fxText(`${d.getUTCFullYear() - 1911}年`, { size: "xxs", color: FLEX_COLOR.faint })
-    ], { width: "48px", flex: 0 });
-    const route = [from, to].filter(Boolean).join(" → ");
-    const time = [dep, arr].filter(Boolean).join("-") || "（無時間）";
-    const right = fxBox("vertical", [
-      fxBox("horizontal", [fxText(flightNo || "（無班機號）", { size: "sm", weight: "bold", color: FLEX_COLOR.ink, flex: 1, wrap: true }),
-        flexTag(cat, FLEX_TAG[cat] || FLEX_TAG_OTHER)], { spacing: "sm" }),
-      fxText([route, time].filter(Boolean).join("・"), { size: "xs", color: FLEX_COLOR.sub, wrap: true })
-    ], { flex: 1, spacing: "xs" });
-    return fxBox("horizontal", [left, right], { spacing: "md", paddingTop: "md", paddingBottom: "md" });
-  };
+  // 通知書上印的是民國年，日期欄一律帶年份（傳一個不可能的「今天」讓它每次都印）
+  const leg = (...a) => flexLegRow(...a, "0000-01-01");
   const twOut = isFilledField(f.出發機場) ? f.出發機場 : "";
   const twBack = back?.twAirport || twOut;
 
@@ -8060,23 +8138,13 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
   if (blank.length) warn.push(`${blank.join("、")}會留白，請列印後手寫`);
   const notes = warn.length ? [{ tone: "amber", title: "請注意", lines: warn }] : [];
   let card = null;
-  if (DIGEST_FLEX) {
-    try {
-      card = buildNoticeFlex({ nat: r.nat, kind: r.kind, f, out: r.out, back: r.back, name, englishName,
-        notes, url, expiry, reused, altText: text });
-    } catch (e) {
-      console.error("📄 通知書卡片組不出來，改送文字:", e.message);
-    }
-  }
-  if (!card) return replyText(replyToken, text);
   try {
-    await client.replyMessage(replyToken, card);
+    card = buildNoticeFlex({ nat: r.nat, kind: r.kind, f, out: r.out, back: r.back, name, englishName,
+      notes, url, expiry, reused, altText: text });
   } catch (e) {
-    // LINE 不收這張卡（格式不合）時 reply token 還沒用掉，改送文字版，至少拿得到連結
-    console.error("⚠️ 通知書卡片 reply 失敗，改送文字:", e.response?.data || e.message);
-    await replyText(replyToken, text);
+    console.error("📄 通知書卡片組不出來，改送文字:", e.message);
   }
-  return null;
+  return replyCard(replyToken, card, text);
 }
 
 /**
@@ -8224,22 +8292,32 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     // 列出讀到的選項，讓人核對有沒有讀錯；但講清楚沒記，免得以為已經訂好了
     const opts = t.flights.map(f =>
       `・${formatDisplayDate(f.date)}　${f.flightNo}　${[f.depTime, f.arrTime].filter(Boolean).join("-")}`.trimEnd());
-    return replyText(replyToken,
-      [`📋 這是航班選項，還沒選定，先不記錄`, ...opts,
-       `選好、開票之後再貼機票或打班機訊息就會記。`].join("\n"));
+    const text = [`📋 這是航班選項，還沒選定，先不記錄`, ...opts,
+       `選好、開票之後再貼機票或打班機訊息就會記。`].join("\n");
+    return replyCard(replyToken, ticketCardOrNull(t, { options: true, altText: text }), text);
   }
   const legs = t.flights.map(f =>
     `${formatDisplayDate(f.date)}　${f.flightNo}` +
     `${[f.depTime, f.arrTime].filter(Boolean).join("-") ? "　" + [f.depTime, f.arrTime].filter(Boolean).join("-") : ""}` +
     `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}`);
   // 只回讀到什麼就好。小姐本來就會接著打公司和姓名，不用每張票都提醒一次。
-  return replyText(replyToken,
-    [`🎫 讀到機票${passengersText(t) ? `　${passengersText(t)}` : ""}`, ...legs,
+  const text = [`🎫 讀到機票${passengersText(t) ? `　${passengersText(t)}` : ""}`, ...legs,
      ...(t.hold
        ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書", ...holdDeadlineLines(t.holdDeadline)]
        : []),
      // 有票號就是已開票；對到人之後，那個人的開票期限就不再提醒
-     ...(t.ticketed ? ["✅ 有電子機票號碼，算已開票"] : [])].join("\n"));
+     ...(t.ticketed ? ["✅ 有電子機票號碼，算已開票"] : [])].join("\n");
+  // 卡片跟彙整、通知書同一套樣式；文字版當通知預覽，也是 LINE 不收卡片時的備案
+  return replyCard(replyToken, ticketCardOrNull(t, { altText: text }), text);
+}
+
+function ticketCardOrNull(t, opts) {
+  try {
+    return buildTicketFlex(t, opts);
+  } catch (e) {
+    console.error("🎫 機票卡片組不出來，改送文字:", e.message);
+    return null;
+  }
 }
 
 
