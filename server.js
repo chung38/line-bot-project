@@ -14,6 +14,7 @@ import { francAll } from "franc";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import JSZip from "jszip";
+import { createRequire } from "node:module";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -4452,6 +4453,119 @@ app.use("/admin", adminRouter);
 app.get("/ping", (req, res) => res.sendStatus(200));
 
 /*
+  行事曆訂閱：把各群組記下來的行程變成一份 .ics，手機／Google 日曆訂閱這個網址就會自動出現。
+
+  網址帶一組密碼（環境變數 CALENDAR_TOKEN，至少 16 個字），沒設就整個關著。
+  不放在群組指令裡給 —— 群組裡有工廠的人，這份是所有群組的資料。
+    https://（網域）/cal/<CALENDAR_TOKEN>.ics　　　　所有群組
+    https://（網域）/cal/<CALENDAR_TOKEN>.ics?g=大成　只要群組名稱有「大成」的
+
+  每次被讀都用當下的記錄重新產生：改期、刪掉、開好票，下次日曆更新就跟著變。
+  一律做成「整天」的事件，班機時間寫在標題 —— 抵達時間是當地時間，硬排成時段反而會錯。
+*/
+const CALENDAR_TOKEN = String(process.env.CALENDAR_TOKEN || "").trim();
+
+function icsEscape(v) {
+  return String(v ?? "").replace(/\\/g, "\\\\").replace(/;/g, "\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+}
+
+/** .ics 一行最多 75 bytes，超過要折行（下一行開頭空一格）；中文一個字 3 bytes，不能從字中間切 */
+function icsFold(line) {
+  if (Buffer.byteLength(line) <= 75) return line;
+  const out = [];
+  let cur = "", len = 0;
+  for (const ch of line) {
+    const n = Buffer.byteLength(ch);
+    if (len + n > (out.length ? 74 : 75)) { out.push(cur); cur = ""; len = 0; }
+    cur += ch; len += n;
+  }
+  out.push(cur);
+  return out.join("\r\n ");
+}
+
+const icsDate = ymd => String(ymd).replace(/-/g, "");
+const icsNextDay = ymd => new Date(Date.parse(`${ymd}T00:00:00Z`) + 864e5).toISOString().slice(0, 10);
+const icsStamp = ms => new Date(ms || Date.now()).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+
+/** 日曆上的標題：「出境 大成-福吉 CI761 09:05」「出境（未定）聚隆-黎文盛」「✅已開票 大成-福吉」 */
+function calendarTitle(it) {
+  if (it.category === "開票期限" && it.ticketedAt) return `✅已開票 ${formatSubject(it)}`;
+  const what = it.category === "其他" ? (String(it.detail || "").slice(0, 20) || "其他") : it.category;
+  const flight = [it.flightNo, it.depTime].filter(Boolean).join(" ");
+  return `${what}${it.status === "planned" ? "（未定）" : ""} ${formatSubject(it)}${flight ? " " + flight : ""}`;
+}
+
+function buildScheduleIcs(groups) {
+  const lines = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//changqing//line-bot schedule//ZH", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+    "X-WR-CALNAME:長青行程", "X-WR-TIMEZONE:Asia/Taipei",
+    // 請日曆程式每小時來拿一次（Google 日曆不一定照做，它大約幾個小時才更新一次）
+    "REFRESH-INTERVAL;VALUE=DURATION:PT1H", "X-PUBLISHED-TTL:PT1H"
+  ];
+  const now = icsStamp();
+  for (const g of groups) {
+    for (const [key, it] of g.items) {
+      if (!YMD_RE.test(it.startDate || "")) continue;
+      const alternative = /或|、/.test(it.dateText || "");
+      const last = it.endDate && it.endDate > it.startDate && !alternative ? it.endDate : it.startDate;
+      const desc = [
+        `群組：${g.name}`,
+        it.detail ? `細節：${it.detail}` : "",
+        [it.depTime, it.arrTime].filter(Boolean).length ? `時間：${[it.depTime, it.arrTime].filter(Boolean).join("-")}（抵達是當地時間）` : "",
+        it.destination ? `目的地：${it.destination}` : "",
+        alternative && it.endDate !== it.startDate ? `日期：${it.dateText}` : "",
+        it.category === "開票期限" && !it.ticketedAt ? "還沒看到開票" : "",
+        it.sourceText ? `原訊息：${String(it.sourceText).slice(0, 300)}` : ""
+      ].filter(Boolean).join("\n");
+      lines.push(
+        "BEGIN:VEVENT",
+        `UID:${crypto.createHash("sha1").update(`${g.gid}|${key}`).digest("hex").slice(0, 24)}@changqing-line-bot`,
+        `DTSTAMP:${now}`,
+        `LAST-MODIFIED:${icsStamp(it.updatedAt)}`,
+        `DTSTART;VALUE=DATE:${icsDate(it.startDate)}`,
+        `DTEND;VALUE=DATE:${icsDate(icsNextDay(last))}`,
+        `SUMMARY:${icsEscape(calendarTitle(it))}`,
+        `DESCRIPTION:${icsEscape(desc)}`,
+        `CATEGORIES:${icsEscape(it.category)}`,
+        "TRANSP:TRANSPARENT",
+        "END:VEVENT"
+      );
+    }
+  }
+  lines.push("END:VCALENDAR");
+  return lines.map(icsFold).join("\r\n") + "\r\n";
+}
+
+function tokenMatches(given, expected) {
+  const a = Buffer.from(String(given || "")), b = Buffer.from(String(expected || ""));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+app.get("/cal/:file", async (req, res) => {
+  const token = String(req.params.file || "").replace(/\.ics$/i, "");
+  if (CALENDAR_TOKEN.length < 16 || !tokenMatches(token, CALENDAR_TOKEN)) return res.sendStatus(404);
+  try {
+    const filter = String(req.query.g || "").trim();
+    const groups = [];
+    for (const [gid, st] of groupSchedules) {
+      if (!isScheduleGroup(gid) || !st.items?.size) continue;
+      let name = joinedGroups.get(gid)?.groupName || "";
+      if (!name) name = (await getGroupSummaryCached(gid).catch(() => null))?.groupName || "";
+      name = name || `群組 ${gid.slice(-6)}`;
+      if (filter && !name.includes(filter)) continue;
+      groups.push({ gid, name, items: st.items });
+    }
+    res.set("Content-Type", "text/calendar; charset=utf-8");
+    res.set("Cache-Control", "no-cache, no-store");
+    res.send(buildScheduleIcs(groups));
+    console.log(`📅 行事曆被讀取：${groups.length} 個群組${filter ? `（${filter}）` : ""}`);
+  } catch (e) {
+    console.error("📅 行事曆產生失敗:", e.message);
+    res.sendStatus(500);
+  }
+});
+
+/*
   通知書下載。刻意放在 /admin 之外 —— 工廠的人要點得開，不可能給他們後台密碼。
   網址用 9 bytes 亂數（約 10^21 種），猜不到；而且綁了到期時間，
   過了班機日期就自動失效，不會變成一個長期掛在網路上的個資頁面。
@@ -7021,7 +7135,7 @@ async function downloadLineImage(messageId) {
     let total = 0;
     res.data.on("data", c => {
       total += c.length;
-      if (total > TICKET_MAX_BYTES) { res.data.destroy(); reject(new Error(`圖片超過上限 ${TICKET_MAX_BYTES} bytes`)); return; }
+      if (total > TICKET_MAX_BYTES) { res.data.destroy(); reject(new Error(`檔案超過上限 ${TICKET_MAX_BYTES} bytes`)); return; }
       chunks.push(c);
     });
     res.data.on("end", () => resolve(Buffer.concat(chunks)));
@@ -7089,6 +7203,71 @@ flights    每一段航程一筆，照圖上由上到下的順序。kind 是 opt
  * 結果是「還沒部署」「模型不會看圖」「這張不是機票」三件事從外面看一模一樣。
  */
 async function extractTicketFromImage(buffer, mime = "image/jpeg") {
+  return askTicketModel([
+    // 給今天日期，模型才判斷得出 02/12 是哪一天（付款期限一定在今天前後）
+    { type: "text", text: `今天是 ${taipeiYMD()}（台北時間）。` },
+    { type: "image_url", image_url: { url: `data:${mime};base64,${buffer.toString("base64")}` } }
+  ]);
+}
+
+/*
+  機票 PDF（旅行社、航空公司寄的電子機票）。
+
+  先把整個 PDF 直接給模型看（跟看圖一樣，表格版面也看得到）；
+  模型不收 PDF 的話，再把 PDF 裡的文字抽出來給它讀。
+  頁數太多的（合約、名冊…）不是機票，不送 —— 一份二十頁的檔案送去辨識只是在燒錢。
+*/
+const TICKET_PDF_MAX_PAGES = Number(process.env.TICKET_PDF_MAX_PAGES ?? 4);
+
+/** 抽 PDF 的文字和頁數。pdfjs 載不到或檔案壞掉就回 null（呼叫端照樣可以直接把 PDF 給模型） */
+async function readPdfText(buffer, maxPages = TICKET_PDF_MAX_PAGES) {
+  try {
+    const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    // 中文字型要靠 cmaps 才轉得回文字，不然抽出來是亂碼
+    const base = path.dirname(createRequire(import.meta.url).resolve("pdfjs-dist/package.json")) + "/";
+    const doc = await pdfjs.getDocument({
+      data: new Uint8Array(buffer), cMapUrl: base + "cmaps/", cMapPacked: true,
+      standardFontDataUrl: base + "standard_fonts/", isEvalSupported: false, disableFontFace: true, verbosity: 0
+    }).promise;
+    const lines = [];
+    for (let i = 1; i <= Math.min(doc.numPages, maxPages); i++) {
+      const tc = await (await doc.getPage(i)).getTextContent();
+      let line = [], lastY = null;
+      for (const it of tc.items) {
+        const y = Math.round(it.transform?.[5] ?? 0);
+        if (lastY !== null && Math.abs(y - lastY) > 2) { lines.push(line.join(" ")); line = []; }
+        if (it.str) line.push(it.str);
+        lastY = y;
+      }
+      lines.push(line.join(" "));
+    }
+    const pages = doc.numPages;
+    await doc.destroy();
+    return { pages, text: lines.map(l => l.trim()).filter(Boolean).join("\n").slice(0, 8000) };
+  } catch (e) {
+    console.warn("📄 PDF 文字抽不出來:", e.message);
+    return null;
+  }
+}
+
+async function extractTicketFromPdf(buffer, fileName = "", parsed = null) {
+  // 檔名常寫公司和名字，給模型參考；但「大成(婷瑜-福吉)」裡的婷瑜是承辦的人，不是旅客
+  const hint = `今天是 ${taipeiYMD()}（台北時間）。這是群組裡傳的 PDF 檔，檔名「${fileName}」。` +
+    `檔名常寫公司和名字（例如「大成(婷瑜-福吉)」：婷瑜是承辦的人，福吉才是工人），旅客姓名一律以檔案內容為準。`;
+  const direct = await askTicketModel([
+    { type: "text", text: hint },
+    { type: "file", file: { filename: fileName || "ticket.pdf", file_data: `data:application/pdf;base64,${buffer.toString("base64")}` } }
+  ]);
+  if (direct.ok) return direct;
+
+  const p = parsed || await readPdfText(buffer);
+  if (!p?.text || p.text.length < 30) return direct;
+  console.log("📄 模型不收 PDF，改送抽出來的文字");
+  return askTicketModel([{ type: "text", text: `${hint}\n以下是 PDF 抽出來的文字（表格可能會亂掉）：\n${p.text}` }]);
+}
+
+/** 機票辨識唯一的 LLM 呼叫：圖、PDF、PDF 的文字都走這裡 */
+async function askTicketModel(content) {
   try {
     const res = await axios.post(
       "https://api.openai.com/v1/chat/completions",
@@ -7096,17 +7275,7 @@ async function extractTicketFromImage(buffer, mime = "image/jpeg") {
         model: TICKET_MODEL,
         messages: [
           { role: "system", content: TICKET_PROMPT },
-          {
-            role: "user",
-            content: [
-              // 給今天日期，模型才判斷得出 02/12 是哪一天（付款期限一定在今天前後）
-              { type: "text", text: `今天是 ${taipeiYMD()}（台北時間）。` },
-              {
-                type: "image_url",
-                image_url: { url: `data:${mime};base64,${buffer.toString("base64")}` }
-              }
-            ]
-          }
+          { role: "user", content }
         ]
       },
       { headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` }, timeout: TICKET_TIMEOUT_MS }
@@ -7917,7 +8086,7 @@ function placeLabel(x) {
  * 貼機票圖的回覆卡片（跟彙整、通知書同一套樣式）。
  * options：報價／比價表，還沒選定 —— 標題講清楚「先不記錄」。
  */
-function buildTicketFlex(t, { options = false, altText = "" } = {}) {
+function buildTicketFlex(t, { options = false, altText = "", pairedTo = [] } = {}) {
   const legs = t.flights.map(f => {
     const cat = isTaiwanAirport(f.from) && !isTaiwanAirport(f.to) ? "出境"
               : !isTaiwanAirport(f.from) && isTaiwanAirport(f.to) ? "入境" : "";
@@ -7930,6 +8099,7 @@ function buildTicketFlex(t, { options = false, altText = "" } = {}) {
       body.push(fxText(`${p.en || p.zh}${p.en && p.zh ? `（${p.zh}）` : ""}`, { size: "md", weight: "bold", color: FLEX_COLOR.ink, wrap: true }));
     }
     if (!pax.length) body.push(fxText("（沒讀到旅客姓名）", { size: "sm", color: FLEX_COLOR.sub }));
+    if (pairedTo.length) body.push(fxText(`→ 記到 ${pairedTo.join("、")}`, { size: "xs", weight: "bold", color: FLEX_COLOR.brand, wrap: true }));
     body.push(fxBox("vertical", [], { margin: "sm" }));
   }
   legs.forEach((row, i) => { if (i || body.length) body.push(fxSep()); body.push(row); });
@@ -8312,7 +8482,7 @@ async function tryPairTicket(gid, { ticket, caption, messageId, bumpCount = fals
 }
 
 /** 群組貼了一張圖：下載、辨識、存起來等說明文字 */
-async function handleTicketImage({ gid, replyToken, messageId }) {
+async function handleTicketImage({ gid, replyToken, messageId, pdfName = "" }) {
   if (!TICKET_OCR_ENABLED || !isScheduleGroup(gid)) return null;
 
   // 只拿來看今天的額度。這份狀態不能留著用 —— 下面的辨識要跑十幾秒，
@@ -8325,10 +8495,20 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
   let out;
   try {
     const buf = await downloadLineImage(messageId);
-    out = await extractTicketFromImage(buf);
+    if (pdfName) {
+      // 先在本機看頁數：好幾頁的是合約、名冊之類，不是機票，安靜略過不花辨識費
+      const parsed = await readPdfText(buf);
+      if (parsed && parsed.pages > TICKET_PDF_MAX_PAGES) {
+        console.log(`📄 ${pdfName} 有 ${parsed.pages} 頁，不像機票，略過`);
+        return null;
+      }
+      out = await extractTicketFromPdf(buf, pdfName, parsed);
+    } else {
+      out = await extractTicketFromImage(buf);
+    }
   } catch (e) {
     console.error("機票圖處理失敗:", gid, e.message);
-    return replyText(replyToken, `⚠️ 機票圖讀不到：${e.message}`);
+    return replyText(replyToken, `⚠️ 機票${pdfName ? " PDF" : "圖"}讀不到：${e.message}`);
   }
 
   /*
@@ -8345,14 +8525,25 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     額度照算（辨識已經花了），但票不進待配對。
   */
   const isOptions = out.ok && out.ticket?.kind === "options";
+  const usable = out.ok && out.ticket && !isOptions ? out.ticket : null;
+
+  // 記到誰身上（顯示在回覆裡）。PDF 的檔名就是說明，先用檔名找人
+  let pairedTo = [];
+  if (usable && pdfName) {
+    pairedTo = await attachTicketByFileName(gid, usable, pdfName, messageId)
+      .catch(e => { console.error("用檔名配對機票失敗:", gid, e.message); return []; });
+  }
+  // 檔名對到了就不再放進待配對（不然下一則說明會再配一次）；額度照算
   const done = await tryPairTicket(gid, {
-    ticket: out.ok && !isOptions ? out.ticket : null, messageId, bumpCount: true
+    ticket: pairedTo.length ? null : usable, messageId, bumpCount: true
   });
+  if (done?.caption) pairedTo = [formatSubject(done.caption)];
 
   // 沒有等著的說明可配：看看是不是剛剛才打過說明的那個人（先打字、後貼圖）
-  if (!done && out.ok && out.ticket && !isOptions) {
-    await attachTicketToRecentRecord(gid, out.ticket, messageId)
-      .catch(e => console.error("機票補進行程失敗:", gid, e.message));
+  if (!pairedTo.length && !done && usable) {
+    const r = await attachTicketToRecentRecord(gid, usable, messageId)
+      .catch(e => { console.error("機票補進行程失敗:", gid, e.message); return null; });
+    if (r?.people) pairedTo = r.people.map(p => subjectOfPerson(gid, p));
   }
 
   // 真的壞掉要講。安靜失敗的話，根本分不出是壞了還是還沒部署
@@ -8384,13 +8575,39 @@ async function handleTicketImage({ gid, replyToken, messageId }) {
     `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}`);
   // 只回讀到什麼就好。小姐本來就會接著打公司和姓名，不用每張票都提醒一次。
   const text = [`🎫 讀到機票${passengersText(t) ? `　${passengersText(t)}` : ""}`, ...legs,
+     ...(pairedTo.length ? [`→ 記到 ${pairedTo.join("、")}`] : []),
      ...(t.hold
        ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書", ...holdDeadlineLines(t.holdDeadline)]
        : []),
      // 有票號就是已開票；對到人之後，那個人的開票期限就不再提醒
      ...(t.ticketed ? ["✅ 有電子機票號碼，算已開票"] : [])].join("\n");
   // 卡片跟彙整、通知書同一套樣式；文字版當通知預覽，也是 LINE 不收卡片時的備案
-  return replyCard(replyToken, ticketCardOrNull(t, { altText: text }), text);
+  return replyCard(replyToken, ticketCardOrNull(t, { altText: text, pairedTo }), text);
+}
+
+/** 「大成-福吉」：這個人記錄裡的公司＋名字 */
+function subjectOfPerson(gid, person) {
+  const company = [...getScheduleState(gid).items.values()].find(v => v.person === person && v.company)?.company || "";
+  return formatSubject({ company, person });
+}
+
+/**
+ * PDF 檔名當說明用：「2979013382815_大成(婷瑜-福吉)機票116.0516…23KG.pdf」
+ * 找檔名裡出現、而且記錄裡有的人（福吉），日期對得上就把機票補進去。
+ * 被 @ 過的群組成員（婷瑜這種承辦的人）不算。回傳記到的「公司-名字」
+ */
+async function attachTicketByFileName(gid, ticket, fileName, messageId) {
+  const st = getScheduleState(gid);
+  const name = String(fileName || "").replace(/\.pdf$/i, "");
+  const staff = st.staffNames || [];
+  const found = (await peopleMentioned(gid, st.items, name)).filter(p => !isStaffName(p, staff));
+  const targets = ticketPeopleFor(ticket, found);
+  const done = [];
+  for (const person of targets) {
+    if ((await mergeTicketForPerson(gid, ticket, person, messageId)) !== null) done.push(subjectOfPerson(gid, person));
+  }
+  if (done.length) console.log(`📄 用檔名把機票記到：${gid} ${done.join("、")}（${fileName}）`);
+  return done;
 }
 
 function ticketCardOrNull(t, opts) {
@@ -8882,6 +9099,20 @@ async function handleEvent(event) {
     gid && isScheduleGroup(gid)
   ) {
     return handleTicketImage({ gid, replyToken, messageId: event.message.id });
+  }
+
+  // PDF 檔（電子機票常用 PDF 傳）：跟機票圖同一套，檔名拿來找是誰的票
+  if (
+    event.type === "message" &&
+    event.message?.type === "file" &&
+    /\.pdf$/i.test(event.message.fileName || "") &&
+    gid && isScheduleGroup(gid)
+  ) {
+    if (Number(event.message.fileSize || 0) > TICKET_MAX_BYTES) {
+      console.log(`📄 ${event.message.fileName} 太大（${event.message.fileSize} bytes），略過`);
+      return null;
+    }
+    return handleTicketImage({ gid, replyToken, messageId: event.message.id, pdfName: event.message.fileName });
   }
 
   /*
