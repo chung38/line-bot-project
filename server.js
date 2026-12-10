@@ -5308,6 +5308,24 @@ function fillFromOlder(newer, older) {
 }
 
 /**
+ * 同一班被重講時，新訊息沒提到的欄位用舊的補。
+ * 目的地、出發機場、行李、機票費、接送一定補；班機號和時間只在新訊息完全沒提班機時才補 ——
+ * 新訊息寫了別的時間卻沒寫班機號，可能是改了班次，舊班機號就不能硬套上去。
+ */
+function keepUnmentioned(newer, older) {
+  const out = { ...newer };
+  for (const f of ["destination", "twAirport", "baggage", "fare", "pickup"]) {
+    if (!String(out[f] || "").trim() && older[f]) out[f] = older[f];
+  }
+  if (!newer.flightNo && !newer.depTime && !newer.arrTime && older.flightNo) {
+    out.flightNo = older.flightNo;
+    out.depTime = older.depTime || "";
+    out.arrTime = older.arrTime || "";
+  }
+  return out;
+}
+
+/**
  * 同一件事記成兩筆、要併成一筆時，留哪一筆的內容。
  * 同一天的：確定的贏過未定的 —— 「麻煩訂機票」（未定）之後才會有訂好的那筆，
  * 而未定那筆的 updatedAt 可能因為後來補機票資料而比較新，不能只看時間。
@@ -6448,6 +6466,23 @@ async function recordScheduleFromMessage(gid, text, messageId, { mentionees = []
     }
     seenInThisMessage.add(key);
 
+    /*
+      同一班（同一個人、同一天）被重講一次：新訊息沒提到的欄位要用舊的補，不能被洗掉。
+      丁氏平就是這樣：機票圖先補了「河內、台中」，後來一則只寫「12/10 VJ1935 1335-1525」的訊息
+      蓋過去，目的地和出發機場就不見了，打 !通知書 才說找不到目的地。
+    */
+    const sameDay = FLIGHT_CATEGORIES.has(item.category)
+      ? [...st.items.values()].filter(v => v.company === item.company && v.person === item.person &&
+          v.startDate === item.startDate && FLIGHT_CATEGORIES.has(v.category))
+      : [];
+    const prevSameKey = st.items.get(key);
+    for (const old of sameDay) Object.assign(item, keepUnmentioned(item, old));
+    // 改了日期（重訂）：班機資料跟著換，但目的地通常不變，沒寫就沿用
+    if (prevSameKey && FLIGHT_CATEGORIES.has(item.category) && prevSameKey.startDate !== item.startDate &&
+        !item.destination && prevSameKey.destination) {
+      item.destination = prevSameKey.destination;
+    }
+
     const merged = dropDuplicateFlights(st.items, item);
     if (merged) console.log(`🔀 同一班航班已合併 ${merged} 筆舊紀錄：`, key);
 
@@ -6892,6 +6927,7 @@ async function maybeSendDigest(gid, replyToken, before = []) {
  * 一片安靜會被當成機器人壞了 —— 這跟「別人亂按不要有反應」是兩回事。
  */
 async function sendDigestOnDemand({ gid, replyToken, view = "date" }) {
+  await waitForInFlight(gid);
   const st = getScheduleState(gid);
   const todayYMD = taipeiYMD();
 
@@ -7381,6 +7417,63 @@ function resolveUndatedLegs(ticket, mine = [], todayYMD = taipeiYMD()) {
     else left.push(leg);
   }
   return { ...ticket, flights: flights.sort((a, b) => a.date.localeCompare(b.date)), undated: left };
+}
+
+/**
+ * 訊息裡出現的台灣機場、國外城市。公司名先拿掉 —— 「台中精機」「高雄xx」不是機場。
+ * 回傳 { tw:["台中"], dest:["河內"] }（各自去重）
+ */
+function placesInText(text, companies = []) {
+  let t = String(text || "").normalize("NFKC");
+  for (const c of companies.filter(Boolean).sort((a, b) => b.length - a.length)) t = t.split(c).join(" ");
+  const lower = t.toLowerCase();
+  const tw = new Set();
+  for (const [key, aliases] of TW_AIRPORT_ALIASES) {
+    for (const a of aliases) {
+      const hit = /^[a-z ]+$/.test(a)
+        ? (a.length <= 3 ? new RegExp(`(^|[^a-z])${a}([^a-z]|$)`).test(lower) : lower.includes(a))
+        : t.includes(a);
+      if (hit) { tw.add(key); break; }
+    }
+  }
+  const dest = new Map();
+  let rest = t;
+  for (const k of Object.keys(DESTINATION_MAP).sort((a, b) => b.length - a.length)) {
+    if (!rest.includes(k)) continue;
+    const en = DESTINATION_MAP[k][1];
+    if (!dest.has(en)) dest.set(en, k);
+    rest = rest.split(k).join(" ");
+  }
+  return { tw: [...tw], dest: [...dest.values()] };
+}
+
+/**
+ * 模型漏掉機場、城市時用訊息原文補。
+ * 「聚泰丁氏平 12/10 VJ1935 13:35-15:25 台中→河內」—— 訊息裡只有一個台灣機場、一個國外城市，
+ * 就補給：這則訊息剛記下的航班，以及訊息裡點名、班機號也寫到的既有航班（模型什麼都沒抽出來時也補得到）。
+ * 只補空的欄位；出現兩個以上（好幾個人不同目的地）就不猜。回傳補了幾筆
+ */
+function fillPlacesFromText(items, text, messageId) {
+  const companies = [...new Set([...items.values()].map(v => v.company))];
+  const { tw, dest } = placesInText(text, companies);
+  if (tw.length !== 1 && dest.length !== 1) return 0;
+  const flat = String(text || "").normalize("NFKC").toUpperCase().replace(/\s+/g, "");
+  let n = 0;
+  for (const [k, v] of [...items]) {
+    if (!FLIGHT_CATEGORIES.has(v.category)) continue;
+    const fromThis = messageId && v.messageId === messageId;
+    const named = v.person && flat.includes(v.person.toUpperCase()) && v.flightNo && flat.includes(v.flightNo.replace(/\s+/g, ""));
+    if (!fromThis && !named) continue;
+    const patch = {};
+    if (!v.twAirport && tw.length === 1) patch.twAirport = tw[0];
+    if (!v.destination && dest.length === 1) patch.destination = dest[0];
+    if (Object.keys(patch).length) {
+      items.set(k, { ...v, ...patch });
+      console.log(`🛫 從訊息補上機場／城市：${formatSubject(v)} ${v.category} ${v.startDate}`, patch);
+      n++;
+    }
+  }
+  return n;
 }
 
 /** 這個群組裡某個人的記錄 */
@@ -8242,6 +8335,7 @@ function buildNoticeFlex({ nat, kind, f, out, back, name, englishName, notes, ur
 }
 
 async function handleNoticeCommand({ gid, replyToken, rest }) {
+  await waitForInFlight(gid);
   await loadCompanyMaster();   // parseNoticeArgs 要靠客戶主檔才認得出公司
   const { name, englishName: typed, city, company: typedCompany } = parseNoticeArgs(rest);
   if (!name) {
@@ -8538,7 +8632,11 @@ async function tryPairTicket(gid, { ticket, caption, messageId, bumpCount = fals
 }
 
 /** 群組貼了一張圖：下載、辨識、存起來等說明文字 */
-async function handleTicketImage({ gid, replyToken, messageId, pdfName = "" }) {
+async function handleTicketImage(args) {
+  return trackInFlight(args.gid, handleTicketImageInner(args));
+}
+
+async function handleTicketImageInner({ gid, replyToken, messageId, pdfName = "" }) {
   if (!TICKET_OCR_ENABLED || !isScheduleGroup(gid)) return null;
 
   // 只拿來看今天的額度。這份狀態不能留著用 —— 下面的辨識要跑十幾秒，
@@ -8883,7 +8981,34 @@ async function handleTicketingMessage(gid, { text, quotedMessageId, messageId, r
  * 順序是「先記錄、後彙整」—— 這樣使用者在週五下午貼的那則，
  * 本身就會出現在同一次送出的彙整裡，不必等下週。
  */
-async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedMessageId = null, mentionees = [] }) {
+/*
+  正在處理中的訊息（行程抽取、機票辨識要跑好幾秒到十幾秒）。
+  「要補 聚泰丁氏平 12/10 … 台中→河內」後面馬上接「!通知書」，通知書會先讀到還沒更新的記錄 ——
+  所以 !通知書、!彙整 先等同一個群組裡還在跑的處理做完（最多等 25 秒，reply token 60 秒內有效）。
+*/
+const groupInFlight = new Map();   // gid → Set<Promise>
+
+function trackInFlight(gid, promise) {
+  if (!groupInFlight.has(gid)) groupInFlight.set(gid, new Set());
+  const set = groupInFlight.get(gid);
+  set.add(promise);
+  promise.finally(() => { set.delete(promise); if (!set.size) groupInFlight.delete(gid); }).catch(() => {});
+  return promise;
+}
+
+async function waitForInFlight(gid, ms = 25000) {
+  const set = groupInFlight.get(gid);
+  if (!set?.size) return;
+  const started = Date.now();
+  await Promise.race([Promise.allSettled([...set]), new Promise(r => setTimeout(r, ms))]);
+  console.log(`⏳ 等同群組的訊息處理完：${gid} ${Date.now() - started}ms`);
+}
+
+async function handleScheduleMessage(args) {
+  return trackInFlight(args.gid, handleScheduleMessageInner(args));
+}
+
+async function handleScheduleMessageInner({ gid, replyToken, text, messageId, quotedMessageId = null, mentionees = [] }) {
   /*
     「聚隆阮文劉離境班機」這種說明文字本身沒有日期，
     一般的行程抽取會直接忽略它。但它可能是前一張機票圖的說明，
@@ -8904,6 +9029,8 @@ async function handleScheduleMessage({ gid, replyToken, text, messageId, quotedM
   let rec = { changed: 0, people: [], companyless: [] };
   try {
     rec = await recordScheduleFromMessage(gid, text, messageId, { mentionees });
+    // 模型漏掉的機場、城市用原文補（模型什麼都沒抽出來時，也補得到訊息裡點名的那班）
+    if (fillPlacesFromText(getScheduleState(gid).items, text, messageId)) await persistSchedule(gid);
 
     /*
       帶日期的說明（「善德阮蔡懷 116/1/31～2/13 重出班機」）走的是上面這條，
