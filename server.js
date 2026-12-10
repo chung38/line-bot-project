@@ -7180,6 +7180,9 @@ passengers 每位旅客一筆，有幾位就輸出幾筆，不要把好幾個名
   zh       圖上如果在英文名旁邊寫了中文名（例如「YOESO/SUTHIDA (蘇替菈)」），填那個中文名；沒寫就留空字串。
 flights    每一段航程一筆，照圖上由上到下的順序。kind 是 options 時，每個選項各一筆。
   date     出發日期，換成 YYYY-MM-DD。圖上寫 Dec 31, 2026 就是 2026-12-31。
+           越南文「CN, 10 thg 1, 2027」是 2027-01-10（thg 1＝1 月，CN＝星期日）。
+           手機 App 截圖常常只拍到一半：某一段的日期被切掉、往上滑掉了，那一段照樣輸出，
+           date 留空字串，其他看得到的照抄。不要猜日期，也不要拿別段的日期來填。
   flightNo 班機代碼，例如 VJ1935、BR397、CI703。
   depTime  起飛時間，24 小時制 HH:MM。
   arrTime  抵達時間，24 小時制 HH:MM。
@@ -7300,7 +7303,7 @@ function normalizeTicket(raw) {
     const h = Number(m[1]);
     return h <= 23 && Number(m[2]) <= 59 ? `${String(h).padStart(2, "0")}:${m[2]}` : "";
   };
-  const flights = (Array.isArray(raw.flights) ? raw.flights : [])
+  let flights = (Array.isArray(raw.flights) ? raw.flights : [])
     .map(f => ({
       date: YMD_RE.test(String(f?.date || "").trim()) ? String(f.date).trim() : "",
       flightNo: String(f?.flightNo || "").trim().toUpperCase().slice(0, 24),
@@ -7309,8 +7312,13 @@ function normalizeTicket(raw) {
       from: String(f?.from || "").trim().slice(0, 40),
       to: String(f?.to || "").trim().slice(0, 40)
     }))
-    .filter(f => f.date && f.flightNo)
-    .sort((a, b) => a.date.localeCompare(b.date));
+    .filter(f => f.flightNo);
+  /*
+    日期沒拍到的那幾段（App 截圖往上滑掉了）先另外放：配對到人之後，
+    用那個人記錄裡的出境／入境日期補（見 resolveUndatedLegs）。全部都沒日期就不算讀到。
+  */
+  const undated = flights.filter(f => !f.date);
+  flights = flights.filter(f => f.date).sort((a, b) => a.date.localeCompare(b.date));
   if (!flights.length) return null;
   const hold = raw.hold === true;
 
@@ -7341,8 +7349,43 @@ function normalizeTicket(raw) {
     hold,
     // 只有沒付款的票才有付款期限；Firestore 不收 undefined，沒有就存 null
     holdDeadline: hold ? normalizeHoldDeadline(raw.holdDeadline, flights[0].date, taipeiYMD()) : null,
-    flights
+    flights,
+    undated
   };
+}
+
+const legIsOutbound = f => isTaiwanAirport(f.from) && !isTaiwanAirport(f.to);
+const legIsInbound = f => !isTaiwanAirport(f.from) && isTaiwanAirport(f.to);
+
+/**
+ * 日期沒拍到的航段，用這個人記錄裡的日期補上。
+ *
+ * 「聚泰丁氏平 12/10-1/10 返鄉」記了出境 12/10、入境 1/10；App 截圖只拍到回程的日期，
+ * 去程 VJ1935 的日期被切掉 —— 去程就是那筆出境，日期用 12/10。
+ * 只在答案唯一時補：方向對（去程配出境、回程配入境）、去程不晚於回程、
+ * 那天沒有別段班機。對不出來的照樣留著，不亂填。mine：這個人的記錄
+ */
+function resolveUndatedLegs(ticket, mine = [], todayYMD = taipeiYMD()) {
+  if (!ticket?.undated?.length) return ticket;
+  const flights = [...ticket.flights];
+  const left = [];
+  for (const leg of ticket.undated) {
+    const out = legIsOutbound(leg), back = legIsInbound(leg);
+    if (!out && !back) { left.push(leg); continue; }
+    const cats = out ? ["出境", "班機"] : ["入境", "班機"];
+    const dates = [...new Set(mine.filter(v => cats.includes(v.category)).map(v => v.startDate))].filter(d =>
+      YMD_RE.test(d || "") && d >= todayYMD &&
+      !flights.some(f => f.date === d) &&
+      (out ? flights.filter(legIsInbound).every(f => f.date >= d) : flights.filter(legIsOutbound).every(f => f.date <= d)));
+    if (dates.length === 1) flights.push({ ...leg, date: dates[0], dateFromRecord: true });
+    else left.push(leg);
+  }
+  return { ...ticket, flights: flights.sort((a, b) => a.date.localeCompare(b.date)), undated: left };
+}
+
+/** 這個群組裡某個人的記錄 */
+function recordsOf(gid, person) {
+  return [...getScheduleState(gid).items.values()].filter(v => v.person === person);
 }
 
 /**
@@ -7787,6 +7830,8 @@ function ticketPeopleFor(ticket, candidates) {
 
 /** 把票併給一個人（各入口共用）：排除、護照衝突檢查都過了才併。回傳併了幾筆或 null */
 async function mergeTicketForPerson(gid, ticket, person, messageId) {
+  // 日期沒拍到的航段，先用這個人的記錄補日期
+  ticket = resolveUndatedLegs(ticket, recordsOf(gid, person));
   if (ticketExcludes(ticket, person) || (ticket.claimed || []).includes(person)) return null;
   if (await passportConflicts(gid, person, passportFor(ticket, person))) return null;
   const st = await getScheduleState(gid);
@@ -8056,21 +8101,27 @@ async function replyCard(replyToken, card, text) {
 }
 
 /** 卡片裡一段航班：左邊日期欄（不是今年就加民國年），右邊班機號＋出境／入境標籤，下一行路線和時間 */
-function flexLegRow(ymd, cat, flightNo, dep, arr, from, to, todayYMD = taipeiYMD()) {
-  const d = new Date(ymd + "T00:00:00Z");
-  const otherYear = d.getUTCFullYear() !== Number(String(todayYMD).slice(0, 4));
-  const left = fxBox("vertical", [
-    fxText(`${d.getUTCMonth() + 1}/${d.getUTCDate()}`, { size: "sm", weight: "bold", color: FLEX_COLOR.ink }),
-    fxText(`週${WD_SHORT[d.getUTCDay()]}`, { size: "xxs", color: FLEX_COLOR.faint }),
-    ...(otherYear ? [fxText(`${d.getUTCFullYear() - 1911}年`, { size: "xxs", color: FLEX_COLOR.faint })] : [])
-  ], { width: "48px", flex: 0 });
+function flexLegRow(ymd, cat, flightNo, dep, arr, from, to, todayYMD = taipeiYMD(), note = "") {
+  let left;
+  if (YMD_RE.test(ymd || "")) {
+    const d = new Date(ymd + "T00:00:00Z");
+    const otherYear = d.getUTCFullYear() !== Number(String(todayYMD).slice(0, 4));
+    left = fxBox("vertical", [
+      fxText(`${d.getUTCMonth() + 1}/${d.getUTCDate()}`, { size: "sm", weight: "bold", color: FLEX_COLOR.ink }),
+      fxText(`週${WD_SHORT[d.getUTCDay()]}`, { size: "xxs", color: FLEX_COLOR.faint }),
+      ...(otherYear ? [fxText(`${d.getUTCFullYear() - 1911}年`, { size: "xxs", color: FLEX_COLOR.faint })] : [])
+    ], { width: "48px", flex: 0 });
+  } else {
+    // 截圖沒拍到日期的那段
+    left = fxBox("vertical", [fxText("日期？", { size: "sm", weight: "bold", color: FLEX_TAG_PLANNED[0] })], { width: "48px", flex: 0 });
+  }
   const route = [from, to].filter(Boolean).join(" → ");
   const time = [dep, arr].filter(Boolean).join("-") || "（無時間）";
   const head = [fxText(flightNo || "（無班機號）", { size: "sm", weight: "bold", color: FLEX_COLOR.ink, flex: 1, wrap: true })];
   if (cat) head.push(flexTag(cat, FLEX_TAG[cat] || FLEX_TAG_OTHER));
   const right = fxBox("vertical", [
     fxBox("horizontal", head, { spacing: "sm" }),
-    fxText([route, time].filter(Boolean).join("・"), { size: "xs", color: FLEX_COLOR.sub, wrap: true })
+    fxText([route, time, note].filter(Boolean).join("・"), { size: "xs", color: FLEX_COLOR.sub, wrap: true })
   ], { flex: 1, spacing: "xs" });
   return fxBox("horizontal", [left, right], { spacing: "md", paddingTop: "md", paddingBottom: "md" });
 }
@@ -8087,10 +8138,10 @@ function placeLabel(x) {
  * options：報價／比價表，還沒選定 —— 標題講清楚「先不記錄」。
  */
 function buildTicketFlex(t, { options = false, altText = "", pairedTo = [] } = {}) {
-  const legs = t.flights.map(f => {
-    const cat = isTaiwanAirport(f.from) && !isTaiwanAirport(f.to) ? "出境"
-              : !isTaiwanAirport(f.from) && isTaiwanAirport(f.to) ? "入境" : "";
-    return flexLegRow(f.date, cat, f.flightNo, f.depTime, f.arrTime, placeLabel(f.from), placeLabel(f.to));
+  const legs = [...t.flights, ...(options ? [] : t.undated || [])].map(f => {
+    const cat = legIsOutbound(f) ? "出境" : legIsInbound(f) ? "入境" : "";
+    return flexLegRow(f.date, cat, f.flightNo, f.depTime, f.arrTime, placeLabel(f.from), placeLabel(f.to),
+      undefined, f.dateFromRecord ? "日期照記錄" : "");
   });
   const body = [];
   if (!options) {
@@ -8109,6 +8160,10 @@ function buildTicketFlex(t, { options = false, altText = "", pairedTo = [] } = {
       fxText(`${t.baggage} 公斤`, { size: "xs", color: FLEX_COLOR.ink, weight: "bold", align: "end", flex: 1 })
     ], { paddingTop: "md" }));
   }
+  if (!options && t.undated?.length) {
+    body.push(flexNote({ tone: "amber", title: `${t.undated.map(f => f.flightNo).join("、")} 沒拍到日期，沒記下來`,
+      lines: ["補一張有日期的截圖，或打班機訊息"] }));
+  }
   if (options) {
     body.push(flexNote({ tone: "amber", title: "還沒選定，先不記錄", lines: ["選好、開票之後再貼機票或打班機訊息就會記"] }));
   } else if (t.hold) {
@@ -8118,7 +8173,7 @@ function buildTicketFlex(t, { options = false, altText = "", pairedTo = [] } = {
   }
 
   const sub = options ? `${t.flights.length} 個選項` :
-    `${(t.passengers || []).length > 1 ? `${t.passengers.length} 位旅客・` : ""}${t.flights.length} 段航班`;
+    `${(t.passengers || []).length > 1 ? `${t.passengers.length} 位旅客・` : ""}${t.flights.length + (t.undated?.length || 0)} 段航班`;
   return {
     type: "flex", altText: altText.slice(0, 1500),
     contents: {
@@ -8404,6 +8459,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
  * 回傳已經寫進去的筆數；湊不成就回 0。
  */
 async function commitTicket(gid, ticket, caption, messageId) {
+  ticket = resolveUndatedLegs(ticket, recordsOf(gid, caption.person));
   const todayYMD = taipeiYMD(new Date());
   const src = `${caption.company}${caption.person}　機票圖：${passengersText(ticket) || "（無英文名）"}`;
   const items = ticketToScheduleItems(ticket, caption.company, caption.person, todayYMD, src, messageId);
@@ -8527,24 +8583,25 @@ async function handleTicketImage({ gid, replyToken, messageId, pdfName = "" }) {
   const isOptions = out.ok && out.ticket?.kind === "options";
   const usable = out.ok && out.ticket && !isOptions ? out.ticket : null;
 
-  // 記到誰身上（顯示在回覆裡）。PDF 的檔名就是說明，先用檔名找人
-  let pairedTo = [];
+  // 記到誰身上（人名，顯示在回覆裡）。PDF 的檔名就是說明，先用檔名找人
+  let paired = [];
   if (usable && pdfName) {
-    pairedTo = await attachTicketByFileName(gid, usable, pdfName, messageId)
+    paired = await attachTicketByFileName(gid, usable, pdfName, messageId)
       .catch(e => { console.error("用檔名配對機票失敗:", gid, e.message); return []; });
   }
   // 檔名對到了就不再放進待配對（不然下一則說明會再配一次）；額度照算
   const done = await tryPairTicket(gid, {
-    ticket: pairedTo.length ? null : usable, messageId, bumpCount: true
+    ticket: paired.length ? null : usable, messageId, bumpCount: true
   });
-  if (done?.caption) pairedTo = [formatSubject(done.caption)];
+  if (done?.caption?.person) paired = [done.caption.person];
 
   // 沒有等著的說明可配：看看是不是剛剛才打過說明的那個人（先打字、後貼圖）
-  if (!pairedTo.length && !done && usable) {
+  if (!paired.length && !done && usable) {
     const r = await attachTicketToRecentRecord(gid, usable, messageId)
       .catch(e => { console.error("機票補進行程失敗:", gid, e.message); return null; });
-    if (r?.people) pairedTo = r.people.map(p => subjectOfPerson(gid, p));
+    if (r?.people) paired = r.people;
   }
+  const pairedTo = paired.map(p => subjectOfPerson(gid, p));
 
   // 真的壞掉要講。安靜失敗的話，根本分不出是壞了還是還沒部署
   if (!out.ok) {
@@ -8560,7 +8617,8 @@ async function handleTicketImage({ gid, replyToken, messageId, pdfName = "" }) {
     群組裡等於同一張票被念兩遍。辨識結果才是真正要給人看的 ——
     那是最可能出錯、而且只有人能發現錯的東西。
   */
-  const t = out.ticket;
+  // 日期沒拍到的那段：對到人了就照他的記錄補上日期再顯示（記錄那邊已經補好了）
+  const t = paired.length && !isOptions ? resolveUndatedLegs(out.ticket, recordsOf(gid, paired[0])) : out.ticket;
   if (isOptions) {
     // 列出讀到的選項，讓人核對有沒有讀錯；但講清楚沒記，免得以為已經訂好了
     const opts = t.flights.map(f =>
@@ -8569,13 +8627,15 @@ async function handleTicketImage({ gid, replyToken, messageId, pdfName = "" }) {
        `選好、開票之後再貼機票或打班機訊息就會記。`].join("\n");
     return replyCard(replyToken, ticketCardOrNull(t, { options: true, altText: text }), text);
   }
-  const legs = t.flights.map(f =>
-    `${formatDisplayDate(f.date)}　${f.flightNo}` +
+  const legLine = f =>
+    `${f.date ? formatDisplayDate(f.date) : "日期？"}　${f.flightNo}` +
     `${[f.depTime, f.arrTime].filter(Boolean).join("-") ? "　" + [f.depTime, f.arrTime].filter(Boolean).join("-") : ""}` +
-    `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}`);
+    `${f.from || f.to ? `　${f.from} → ${f.to}` : ""}` + (f.dateFromRecord ? "（日期照記錄）" : "");
+  const legs = [...t.flights, ...(t.undated || [])].map(legLine);
   // 只回讀到什麼就好。小姐本來就會接著打公司和姓名，不用每張票都提醒一次。
   const text = [`🎫 讀到機票${passengersText(t) ? `　${passengersText(t)}` : ""}`, ...legs,
      ...(pairedTo.length ? [`→ 記到 ${pairedTo.join("、")}`] : []),
+     ...(t.undated?.length ? [`⚠️ ${t.undated.map(f => f.flightNo).join("、")} 沒拍到日期，沒記下來；補一張有日期的截圖，或打班機訊息`] : []),
      ...(t.hold
        ? ["⚠️ 這張還沒付款（HOLD），確認出票前先別發通知書", ...holdDeadlineLines(t.holdDeadline)]
        : []),
@@ -8594,7 +8654,7 @@ function subjectOfPerson(gid, person) {
 /**
  * PDF 檔名當說明用：「2979013382815_大成(婷瑜-福吉)機票116.0516…23KG.pdf」
  * 找檔名裡出現、而且記錄裡有的人（福吉），日期對得上就把機票補進去。
- * 被 @ 過的群組成員（婷瑜這種承辦的人）不算。回傳記到的「公司-名字」
+ * 被 @ 過的群組成員（婷瑜這種承辦的人）不算。回傳記到的人名
  */
 async function attachTicketByFileName(gid, ticket, fileName, messageId) {
   const st = getScheduleState(gid);
@@ -8604,7 +8664,7 @@ async function attachTicketByFileName(gid, ticket, fileName, messageId) {
   const targets = ticketPeopleFor(ticket, found);
   const done = [];
   for (const person of targets) {
-    if ((await mergeTicketForPerson(gid, ticket, person, messageId)) !== null) done.push(subjectOfPerson(gid, person));
+    if ((await mergeTicketForPerson(gid, ticket, person, messageId)) !== null) done.push(person);
   }
   if (done.length) console.log(`📄 用檔名把機票記到：${gid} ${done.join("、")}（${fileName}）`);
   return done;
