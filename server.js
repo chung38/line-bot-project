@@ -6230,6 +6230,21 @@ function dropStaffAsWorker(items, staffNames = []) {
   return n;
 }
 
+/**
+ * 人名欄裡是「武庭尊居留證」這種（舊版把一般訊息當成機票說明留下的）：整筆不是真的，刪掉。
+ * 名字後面接證件、薪資這類詞的，不會是任何人的名字。
+ */
+function dropNonNameRecords(items) {
+  let n = 0;
+  for (const [k, v] of [...items]) {
+    if (!v.person || !/居留證|健保卡|護照|體檢|薪資|扣款|遺失|重辦|補辦/.test(v.person)) continue;
+    items.delete(k);
+    console.log(`🧹 人名不像名字，刪掉這筆：${k}`);
+    n++;
+  }
+  return n;
+}
+
 async function loadGroupSchedules() {
   // 判斷兩個公司寫法是不是同一家時會查客戶資料
   await loadCompanyMaster().catch(e => console.error("客戶資料載入失敗:", e.message));
@@ -6261,6 +6276,7 @@ async function loadGroupSchedules() {
     }
     const staffNames = Array.isArray(d.staffNames) ? d.staffNames : [];
     mergedTotal += dropStaffAsWorker(items, staffNames);
+    mergedTotal += dropNonNameRecords(items);
 
     groupSchedules.set(doc.id, {
       items,
@@ -7560,7 +7576,34 @@ function zhNameClose(a, b) {
 function ticketExcludes(ticket, person) {
   const ps = ticket?.passengers || [];
   const key = String(person || "").normalize("NFKC").replace(/\s+/g, "");
-  return ps.length > 0 && ps.every(p => p.zh) && !ps.some(p => zhNameSimilar(p.zh, key));
+  if (ps.length > 0 && ps.every(p => p.zh) && !ps.some(p => zhNameSimilar(p.zh, key))) return true;
+  // 越南人的中文名第一個字是姓，護照上一定有對應的拼音：武庭尊是 VU／VO，不會是 NGUYEN, VAN QUY
+  return ps.length > 0 && ps.every(p => vnSurnameMismatch(key, p.en));
+}
+
+/*
+  越南姓氏：中文字 → 護照拼音。只用來「擋掉明顯不對的」，不拿來配對。
+  泰國、印尼、菲律賓的中文名是音譯，第一個字不是姓（農塔那的「農」不是越南的農姓），
+  所以只在護照上看得到越南姓氏時才比。
+*/
+const VN_SURNAMES = {
+  阮: ["NGUYEN"], 陳: ["TRAN"], 黎: ["LE"], 范: ["PHAM"], 黃: ["HOANG", "HUYNH"], 潘: ["PHAN"],
+  武: ["VU", "VO"], 禹: ["VU", "VO"], 鄧: ["DANG"], 裴: ["BUI"], 杜: ["DO"], 胡: ["HO"], 吳: ["NGO"],
+  楊: ["DUONG"], 李: ["LY"], 丁: ["DINH"], 段: ["DOAN"], 何: ["HA"], 林: ["LAM"], 梅: ["MAI"],
+  劉: ["LUU"], 譚: ["DAM"], 鄭: ["TRINH"], 張: ["TRUONG"], 郭: ["QUACH"], 謝: ["TA"], 高: ["CAO"],
+  甘: ["CAM"], 農: ["NONG"], 王: ["VUONG"], 朱: ["CHU"], 周: ["CHU"], 宋: ["TONG"], 陶: ["DAO"],
+  蘇: ["TO"], 盧: ["LU"], 呂: ["LU", "LUU"], 曹: ["TAO"], 魏: ["NGUY"], 孫: ["TON"], 韋: ["VI"],
+  陸: ["LUC"], 蔡: ["THAI"], 葉: ["DIEP"], 符: ["PHU"], 金: ["KIM"], 文: ["VAN"], 馮: ["PHUNG"]
+};
+const VN_SURNAME_SET = new Set(Object.values(VN_SURNAMES).flat());
+
+function vnSurnameMismatch(zhName, en) {
+  const want = VN_SURNAMES[String(zhName || "").charAt(0)];
+  const tokens = flatPassport(en).split(" ").filter(Boolean);
+  // 護照上要先看得到越南姓氏才比（VAN、THI 是中間名，不算）
+  const vnTokens = tokens.filter(t => VN_SURNAME_SET.has(t) && t !== "VAN");
+  if (!want || !vnTokens.length) return false;
+  return !tokens.some(t => want.includes(t));
 }
 
 /** 給人看的乘客清單：「YOESO/SUTHIDA、DUANGCHANG/THIDARAT」 */
@@ -7656,22 +7699,38 @@ function splitCompanyPrefix(raw) {
   return null;
 }
 
+/*
+  機票說明長什麼樣：「善德阮文貴重出班機」「聚隆阮文劉離境班機」「大成-福吉」——
+  一個短句，公司＋名字，頂多再加跟機票有關的字。
+
+  「善德武庭尊居留證，健保卡遺失，請我們幫忙重辦，戶頭有錢請直接扣款，謝謝」不是：
+  它也是公司開頭、沒有日期，舊版就把它當說明，還把「武庭尊居留證」當成人名，
+  下一張阮文貴的機票就記到它身上去了。
+*/
+const CAPTION_TICKET_WORDS = /離境|入境|出境|返鄉|重出|班機|機票|機位|航班|回國|回台|回臺|來台|來臺|探親|單程|來回|行程|電子票/;
+// 這些字不會是名字的一部分：名字後面接了證件、薪資這類詞，就是在講別的事
+const NOT_NAME_WORDS = /居留證|健保卡|護照|體檢|薪資|薪水|扣款|遺失|重辦|補辦|宿舍|請假|加班|離職|轉出|轉入|承接|驗證|資料|通知|行程|班機|機票|離境|入境|出境|返鄉|重出/;
+
 function parseTicketCaption(text) {
   const raw = String(text || "").normalize("NFKC").replace(/\s+/g, "");
-  if (!raw || raw.length > 40) return null;
+  if (!raw || raw.length > 30) return null;
+  // 有句讀、問號的是在講一件事，不是說明
+  if (/[，,。.！!？?；;、]/.test(raw)) return null;
 
   const split = splitCompanyPrefix(raw);
   if (!split) return null;
   const company = split.company;
-  const rest = split.rest;
+  const rest = split.rest.replace(/^[-－—:：的]+/, "");
 
   // 姓名取到關鍵字前面為止
-  const m = /^[一-鿿]{2,6}/.exec(
-    rest.replace(/^[-－—:：的]+/, "")
-  );
+  const m = /^[一-鿿]{2,6}/.exec(rest);
   if (!m) return null;
-  const person = m[0].replace(/(離境|入境|出境|返鄉|重出|班機|機票|行程|資料|通知).*$/, "");
+  const cut = NOT_NAME_WORDS.exec(m[0]);
+  const person = (cut ? m[0].slice(0, cut.index) : m[0]).replace(/的$/, "");
   if (person.length < 2) return null;
+  const tail = rest.slice(person.length);
+  // 名字後面還有字，就要是跟機票有關的字；只有「公司＋名字」也算說明
+  if (tail && !CAPTION_TICKET_WORDS.test(tail)) return null;
   return { company, person, keyword: /重出|返鄉|探親/.exec(rest)?.[0] || "" };
 }
 
