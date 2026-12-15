@@ -58,6 +58,34 @@ const lineConfig = {
 };
 const client = new Client(lineConfig);
 
+/*
+  不用 push。
+
+  LINE 輕用量方案一個月 200 則免費，而 push 到群組是「群組裡每個人各算一則」——
+  14 人的群組 push 一次就是 14 則。回覆（reply）不計費，所以整個機器人只用 reply。
+
+  以前翻譯的 reply 失敗時（處理超過一分鐘、伺服器剛睡醒、語音轉錄比較久）會改用 push 補送，
+  額度就是這樣被吃掉的。現在所有 push 都經過 linePush，預設一律擋下並記錄在 pushStats；
+  真的需要時在 Render 設 ALLOW_PUSH=true。
+*/
+const ALLOW_PUSH = process.env.ALLOW_PUSH === "true";
+const pushStats = { blocked: 0, sent: 0, since: Date.now(), recent: [] };
+
+async function linePush(to, messages, reason = "") {
+  const entry = { at: Date.now(), to, reason, blocked: !ALLOW_PUSH };
+  pushStats.recent = [...pushStats.recent, entry].slice(-20);
+  if (!ALLOW_PUSH) {
+    pushStats.blocked++;
+    console.warn(`🚫 擋下 push（ALLOW_PUSH 沒開，不扣額度）：${to} ${reason}`);
+    const e = new Error("push 已停用（ALLOW_PUSH 沒開）");
+    e.pushBlocked = true;
+    throw e;
+  }
+  pushStats.sent++;
+  console.warn(`📤 push（會扣 LINE 額度，群組是每人一則）：${to} ${reason}`);
+  return client.pushMessage(to, messages);
+}
+
 const translationCache = new LRUCache({
   max: 2000,
   ttl: 24 * 60 * 60 * 1000
@@ -425,7 +453,10 @@ async function handleAudioMessage(event, gid, uid, replyToken) {
 
   // 額度要在下載與轉錄之前檢查，過期的訂閱不該產生任何成本
   const useResult = await canUseGroup(gid);
-  if (!useResult.ok) return null;
+  if (!useResult.ok) {
+    await noticeTranslationBlocked(gid, replyToken, useResult);
+    return null;
+  }
 
   voiceInFlight++;
   try {
@@ -455,7 +486,9 @@ async function handleAudioMessage(event, gid, uid, replyToken) {
       message: { type: "text", text: transcript },
       prefix: `🎤 ${transcript}\n\n`,
       // 語音訊息的 quoteToken 一樣可用，譯文會掛在原語音下方
-      quoteToken: event.message?.quoteToken || null
+      quoteToken: event.message?.quoteToken || null,
+      // 轉錄已經花掉一段時間，翻譯要在 reply 期限前收手
+      eventTime: Number(event.timestamp) || Date.now()
     });
   } catch (e) {
     console.error("語音處理失敗：", e.message);
@@ -1669,7 +1702,7 @@ async function safeReplyOrPush(replyToken, gid, text, quoteToken = null) {
       return true;
     } catch (e) {
       console.error(
-        "LINE Reply 失敗，改用 Push：",
+        ALLOW_PUSH ? "LINE Reply 失敗，改用 Push：" : "LINE Reply 失敗：",
         e.response?.data || e.message
       );
     }
@@ -1679,9 +1712,14 @@ async function safeReplyOrPush(replyToken, gid, text, quoteToken = null) {
     console.error("safeReplyOrPush 缺少 gid");
     return false;
   }
+  if (!ALLOW_PUSH) {
+    // 多半是處理超過一分鐘、reply token 過期了。不改用 push（會扣額度）
+    console.warn("⏱️ reply 沒送出去，依設定不改用 push：", gid);
+    return false;
+  }
 
   try {
-    await client.pushMessage(gid, buildTextMessage(text, quoteToken));
+    await linePush(gid, buildTextMessage(text, quoteToken), "reply 失敗補送");
     return true;
   } catch (e) {
     console.error(
@@ -1728,21 +1766,24 @@ function splitTextForLine(text, limit = LINE_TEXT_LIMIT) {
 
 async function sendLongText(replyToken, gid, text, quoteToken = null) {
   const chunks = splitTextForLine(text);
+  if (chunks.length === 1) return safeReplyOrPush(replyToken, gid, chunks[0], quoteToken);
 
-  // 只有第一則帶引用；每一則都掛一個相同的引用區塊會很吵
-  const ok = await safeReplyOrPush(replyToken, gid, chunks[0], quoteToken);
-
-  for (let i = 1; i < chunks.length; i++) {
-    if (!gid) break;
-    try {
-      await client.pushMessage(gid, { type: "text", text: chunks[i] });
-    } catch (e) {
-      console.error("LINE Push 續傳失敗：", e.response?.data || e.message);
-      break;
-    }
+  /*
+    超長的分成好幾則，一次 reply 送完（一次最多 5 則）。
+    以前第二則以後用 push 補，每一則都要扣「群組人數」那麼多的額度。
+    只有第一則帶引用；每一則都掛一個相同的引用區塊會很吵。
+  */
+  const msgs = chunks.slice(0, 5).map((c, i) => buildTextMessage(c, i === 0 ? quoteToken : null));
+  if (chunks.length > 5) {
+    msgs[4] = buildTextMessage(`${chunks[4].slice(0, LINE_TEXT_LIMIT - 40)}\n\n（太長了，後面省略）`);
   }
-
-  return ok;
+  try {
+    await client.replyMessage(replyToken, msgs);
+    return true;
+  } catch (e) {
+    console.error("LINE Reply（多則）失敗：", e.response?.data || e.message);
+    return false;
+  }
 }
 
 async function loadLang() {
@@ -2865,7 +2906,7 @@ if (DEBUG_TRANSLATION) {
 return restored;
 }
 
-async function processTranslationInBackground(replyToken, gid, uid, masked, segments, rawLines, langSet, sourceLang, ownerUserId, hasOfficialMentionData = false, prefix = "", quoteToken = null) {
+async function processTranslationInBackground(replyToken, gid, uid, masked, segments, rawLines, langSet, sourceLang, ownerUserId, hasOfficialMentionData = false, prefix = "", quoteToken = null, deadline = 0) {
   const allNeededLangs = new Set();
   const langOutputs = {};
 
@@ -2989,7 +3030,7 @@ const shouldSkipSourceLanguage =
     timeoutHandle = setTimeout(() => {
       translationTimedOut = true;
       reject(new Error("Translation timeout"));
-    }, TRANSLATION_TOTAL_TIMEOUT_MS);
+    }, translationBudgetMs(deadline));
   });
 
   try {
@@ -3059,10 +3100,13 @@ const shouldSkipSourceLanguage =
   // prefix 用於語音訊息：先顯示轉錄原文，讓群組知道機器人聽到了什麼
   const fullText = `${speakerLine}${prefix}${replyText.trim()}`;
 
-  // 這裡原本用 safeReply（明確不 push）。但翻譯是背景進行的，
-  // 主模型 25 秒 + fallback 25 秒之後 replyToken 很可能已失效，
-  // 一旦 reply 失敗整則翻譯就無聲消失，額度卻照扣。改用 reply 失敗自動轉 push。
-  await sendLongText(replyToken, gid, fullText, quoteToken);
+  /*
+    只用 reply。以前 reply 失敗會改用 push 補送，push 到群組是每個人各扣一則，
+    免費額度就是這樣被吃掉的。現在翻譯會在 reply 期限前收手（見 translationBudgetMs），
+    真的趕不上就記 log、不補送（要補送設 ALLOW_PUSH=true）。
+  */
+  const sent = await sendLongText(replyToken, gid, fullText, quoteToken);
+  if (!sent) console.warn(`⏱️ 翻譯沒送出去（多半是超過 reply 期限）：${gid} 花了 ${deadline ? Math.round((Date.now() - (deadline - REPLY_WINDOW_MS)) / 1000) + " 秒" : "?"}`);
 
   // 成本與目標語言數成正比，額度不應該固定只扣 1
   await incrementMonthlyUsage(ownerUserId, targetLangs.length, masked.length);
@@ -3116,11 +3160,11 @@ async function sendImagesToGroup(gid, dateStr) {
 
   for (const url of imgs) {
     try {
-      await client.pushMessage(gid, {
+      await linePush(gid, {
         type: "image",
         originalContentUrl: url,
         previewImageUrl: url
-      });
+      }, "文宣圖片");
       success++;
     } catch (e) {
       console.error(`❌ 推播圖片失敗: ${url}`, e.message);
@@ -3242,7 +3286,7 @@ async function sendMenu(gid, { replyToken = null, retry = 0 } = {}) {
   }
 
   try {
-    await client.pushMessage(gid, msg);
+    await linePush(gid, msg, "選單");
   } catch (e) {
     console.error("sendMenu 失敗:", e.response?.data || e.message);
     if (e.response?.status === 429 && retry < 3) {
@@ -4643,7 +4687,7 @@ app.post(
   message 可以是真的 LINE 文字訊息，也可以是語音轉錄後合成的
   { type: "text", text: 轉錄結果 }。
 */
-async function dispatchTranslation({ gid, uid, replyToken, message, prefix = "", quoteToken = null }) {
+async function dispatchTranslation({ gid, uid, replyToken, message, prefix = "", quoteToken = null, eventTime = 0 }) {
   const langSet = groupLang.get(gid);
   if (!langSet || langSet.size === 0) return null;
 
@@ -4686,17 +4730,48 @@ async function dispatchTranslation({ gid, uid, replyToken, message, prefix = "",
   const sourceLang = detectLang(normalizedForDetect);
 
   const useResult = await canUseGroup(gid);
-  if (!useResult.ok) return null;
+  if (!useResult.ok) {
+    await noticeTranslationBlocked(gid, replyToken, useResult);
+    return null;
+  }
 
   const rawLines = masked.split("\n");
   if (!rawLines.length) return null;
 
   processTranslationInBackground(
     replyToken, gid, uid, masked, segments, rawLines,
-    langSet, sourceLang, useResult.inviterUserId, hasOfficialMentionData, prefix, quoteToken
+    langSet, sourceLang, useResult.inviterUserId, hasOfficialMentionData, prefix, quoteToken,
+    eventTime ? eventTime + REPLY_WINDOW_MS : 0
   ).catch(e => console.error("背景翻譯失敗:", e));
 
   return null;
+}
+
+/*
+  reply token 收到後大約一分鐘內要用掉，過了就送不出去（而我們不再改用 push）。
+  所以翻譯要在期限前停手：寧可先回已經翻好的部分（「部分翻譯逾時」），也不要整則送不出去。
+  deadline 是 LINE 事件時間＋55 秒；伺服器剛睡醒、語音轉錄花比較久時，留給翻譯的時間就自動變短。
+*/
+const REPLY_WINDOW_MS = Number(process.env.REPLY_WINDOW_MS || 55000);
+
+function translationBudgetMs(deadline) {
+  if (!deadline) return TRANSLATION_TOTAL_TIMEOUT_MS;
+  return Math.max(5000, Math.min(TRANSLATION_TOTAL_TIMEOUT_MS, deadline - Date.now() - 3000));
+}
+
+/*
+  翻譯沒有啟動（授權者的試用到期、額度用完、被停用、沒綁授權者）時，以前完全沒反應，
+  群組只覺得機器人壞了。現在用 reply（不扣額度）講一次原因，同一個群組 12 小時內只講一次。
+*/
+const translationBlockedNoticeAt = new Map();
+
+async function noticeTranslationBlocked(gid, replyToken, useResult) {
+  console.warn(`🔒 翻譯沒有啟動：${gid} ${useResult.code} 授權者=${useResult.inviterUserId || "（無）"}`);
+  const last = translationBlockedNoticeAt.get(gid) || 0;
+  if (!replyToken || Date.now() - last < 12 * 3600e3) return;
+  translationBlockedNoticeAt.set(gid, Date.now());
+  const reason = useResult.message || "授權狀態不符";
+  await safeReplyOrPush(replyToken, gid, `⚠️ 這個群組的翻譯暫停中：${reason}\n請管理員到後台「群組」查看授權者和方案。`);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -6580,7 +6655,7 @@ async function sendDigestReply(replyToken, gid, body, before = []) {
     }
     if (DIGEST_ALLOW_PUSH) {
       try {
-        await client.pushMessage(gid, msgs.length === 1 ? msgs[0] : msgs);
+        await linePush(gid, msgs.length === 1 ? msgs[0] : msgs, "彙整");
         console.warn("⚠️ 彙整改用 push 送出，已計入 LINE 額度:", gid);
         return true;
       } catch (e2) {
@@ -9197,10 +9272,78 @@ async function handleScheduleMessageInner({ gid, replyToken, text, messageId, qu
   return null;
 }
 
+/*
+  !額度 —— 用 LINE 官方的數字看這個月的訊息額度被誰用掉。
+  push、群發才扣額度；reply 不扣。分種類列出來，就看得出是機器人 push 還是後台群發。
+  只給設定群組的人看（群組授權者；一對一聊天要是某個群組的授權者），工廠的人看不到。
+*/
+const INSIGHT_TYPES = [
+  ["apiPush", "機器人 push", true], ["apiMulticast", "機器人 multicast", true],
+  ["apiBroadcast", "機器人群發", true], ["apiNarrowcast", "機器人指定群發", true],
+  ["broadcast", "後台群發訊息", true], ["targeting", "後台指定對象群發", true],
+  ["apiReply", "機器人 reply（不扣額度）", false], ["autoResponse", "自動回應", false],
+  ["welcomeResponse", "加好友歡迎訊息", false], ["chat", "後台一對一聊天", false]
+];
+
+async function lineQuotaReport() {
+  const H = { headers: { Authorization: `Bearer ${process.env.LINE_CHANNEL_ACCESS_TOKEN}` }, timeout: 10000 };
+  const [quota, used] = await Promise.all([
+    axios.get("https://api.line.me/v2/bot/message/quota", H).then(r => r.data).catch(() => null),
+    axios.get("https://api.line.me/v2/bot/message/quota/consumption", H).then(r => r.data).catch(() => null)
+  ]);
+  const [y, m, d] = taipeiYMD().split("-").map(Number);
+  const days = [];
+  for (let i = 1; i < d; i++) days.push(`${y}${String(m).padStart(2, "0")}${String(i).padStart(2, "0")}`);
+  const stats = await Promise.all(days.map(ds =>
+    axios.get(`https://api.line.me/v2/bot/insight/message/delivery?date=${ds}`, H)
+      .then(r => [ds, r.data]).catch(() => [ds, null])));
+
+  const lines = ["📊 LINE 免費訊息（這個月，LINE 官方數字）"];
+  lines.push(Number.isFinite(used?.totalUsage) && quota?.type
+    ? `已用 ${used.totalUsage} / ${quota.type === "limited" ? quota.value : "不限"}（push、群發才扣，reply 不扣）`
+    : "（讀不到額度，可能是權限或網路問題）");
+
+  const total = {}, byDay = {};
+  for (const [ds, st] of stats) {
+    if (!st || st.status !== "ready") continue;
+    for (const [k] of INSIGHT_TYPES) {
+      const n = Number(st[k] || 0);
+      total[k] = (total[k] || 0) + n;
+      if (n && (k === "apiPush" || k === "broadcast" || k === "targeting")) {
+        (byDay[k] ||= []).push(`${Number(ds.slice(4, 6))}/${Number(ds.slice(6))} ${n}`);
+      }
+    }
+  }
+  lines.push("", `依種類（${m}/1 到昨天）`);
+  for (const [k, label] of INSIGHT_TYPES) {
+    if (!total[k]) continue;
+    lines.push(`・${label}：${total[k]}`);
+    if (byDay[k]) lines.push(`　${byDay[k].slice(-10).join("、")}`);
+  }
+  if (!Object.values(total).some(Boolean)) lines.push("（LINE 還沒給資料，隔天才會有）");
+
+  lines.push("", `這次開機後（${formatDisplayDate(taipeiYMD(new Date(pushStats.since + 8 * 3600e3)))} 起）`,
+    `擋下的 push：${pushStats.blocked} 次${ALLOW_PUSH ? "" : "（ALLOW_PUSH 沒開，push 一律不送）"}`);
+  const last = pushStats.recent[pushStats.recent.length - 1];
+  if (last) {
+    const t = new Date(last.at + 8 * 3600e3).toISOString().slice(5, 16).replace("T", " ").replace("-", "/");
+    lines.push(`最近一次：${t} ${last.reason || ""}${last.blocked ? "（擋下）" : "（送出）"}`);
+  }
+  return lines.join("\n");
+}
+
 async function handleEvent(event) {
   const gid = event.source?.groupId || null;
   const uid = event.source?.userId || null;
   const replyToken = event.replyToken || null;
+
+  if (event.type === "message" && event.message?.type === "text" && event.message.text.trim() === "!額度") {
+    const allowed = gid ? isAuthorizedOperator(gid, uid) : [...groupInviter.values()].includes(uid);
+    if (!allowed) return null;
+    const report = await lineQuotaReport().catch(e => `讀不到額度：${e.message}`);
+    await safeReplyOrPush(replyToken, gid, report);
+    return null;
+  }
 
   if (event.type === "leave" && gid) {
     /*
@@ -9495,13 +9638,25 @@ async function handleEvent(event) {
         return null;
       }
 
-      await safeReplyOrPush(replyToken, gid, `正在抓取 ${dateStr} 的文宣圖片，請稍候...`);
-      const count = await sendImagesToGroup(gid, dateStr);
-
-      if (count > 0) {
-        await client.pushMessage(gid, { type: "text", text: i18n["zh-TW"].propagandaPushed.replace("{dateStr}", dateStr) });
-      } else {
-        await client.pushMessage(gid, { type: "text", text: i18n["zh-TW"].propagandaNotFound });
+      /*
+        不先回「請稍候」—— reply token 只能用一次，要留給圖片。
+        以前圖片一張一張用 push 送，每張都扣「群組人數」那麼多的額度。
+        現在抓好之後一次 reply：一則說明＋最多 4 張圖（一次 reply 最多 5 則）。
+      */
+      const imgs = await fetchImageUrlsByDate(gid, dateStr);
+      if (!imgs.length) {
+        await safeReplyOrPush(replyToken, gid, i18n["zh-TW"].propagandaNotFound);
+        return null;
+      }
+      const shown = imgs.slice(0, 4);
+      const head = `📢 ${dateStr} 的文宣圖片` + (imgs.length > shown.length ? `（共 ${imgs.length} 張，這裡先放 ${shown.length} 張）` : "");
+      try {
+        await client.replyMessage(replyToken, [
+          { type: "text", text: head },
+          ...shown.map(url => ({ type: "image", originalContentUrl: url, previewImageUrl: url }))
+        ]);
+      } catch (e) {
+        console.error("文宣圖片 reply 失敗（不改用 push）:", e.response?.data || e.message);
       }
       return null;
     }
@@ -9603,7 +9758,8 @@ async function handleEvent(event) {
       gid, uid, replyToken,
       message: event.message,
       // webhook 的 message 物件直接帶 quoteToken，不需額外呼叫 API
-      quoteToken: event.message.quoteToken || null
+      quoteToken: event.message.quoteToken || null,
+      eventTime: Number(event.timestamp) || Date.now()
     });
   }
 
