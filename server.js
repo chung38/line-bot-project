@@ -8197,7 +8197,16 @@ async function replyText(replyToken, text) {
  * 小姐打錯順序（先打英文名）也還是認得出來。
  */
 function parseNoticeArgs(rest) {
-  const tokens = String(rest || "").trim().split(/[\s,，、]+/).filter(Boolean);
+  /*
+    中文和英文黏在一起（「黃文中HOANG VAN TRUNG」）、或中間是看不見的字元時，
+    原本整段被當成一個中文詞，姓名就變成「黃文中 HOANG」，回「找不到班機記錄」。
+    先在中英文交界補空白，看不見的字元也當空白。
+  */
+  const cleaned = String(rest || "").normalize("NFKC")
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, " ")
+    .replace(/([一-鿿])(?=[A-Za-z])/g, "$1 ")
+    .replace(/([A-Za-z])(?=[一-鿿])/g, "$1 ");
+  const tokens = cleaned.trim().split(/[\s,，、]+/).filter(Boolean);
   const cjk = [], latin = [];
   for (const t of tokens) {
     (/[一-鿿]/.test(t) ? cjk : latin).push(t);
@@ -8220,9 +8229,26 @@ function parseNoticeArgs(rest) {
     if (!city && lookupDestination(tok)) city = tok;
     else if (!name) name = tok;
   }
-  // 只有一個中文詞而它剛好是城市名時，那應該是姓名不是城市
-  if (!name && city) { name = city; city = ""; }
-  return { name, englishName: latin.join(" ").toUpperCase(), city, company };
+  const englishName = latin.join(" ").toUpperCase();
+  // 只有一個中文詞而它剛好是城市名、又沒打英文名時，那應該是姓名不是城市
+  //（有打英文名的話，「!通知書 HOANG VAN TRUNG 河內」的河內是城市，人用英文名去找）
+  if (!name && city && !englishName) { name = city; city = ""; }
+  return { name, englishName, city, company };
+}
+
+/**
+ * 用護照英文名找這個群組裡記過的人（機票圖記下來的英文名）。只對到一個才算。
+ * 「!通知書 HOANG VAN TRUNG 河內」沒打中文名、或中文名打錯字時，靠這個找到黃文中。
+ */
+async function personByPassport(gid, items, englishName) {
+  const want = flatPassport(englishName);
+  if (!want) return "";
+  const persons = [...new Set([...items.values()].filter(v => v.person && FLIGHT_CATEGORIES.has(v.category)).map(v => v.person))];
+  const hits = [];
+  for (const p of persons) {
+    if (flatPassport(await knownPassport(gid, p)) === want) hits.push(p);
+  }
+  return hits.length === 1 ? hits[0] : "";
 }
 
 /** 台北時間某天的 23:59:59，用來算連結到期 */
@@ -8396,7 +8422,27 @@ function buildNoticeFlex({ nat, kind, f, out, back, name, englishName, notes, ur
 async function handleNoticeCommand({ gid, replyToken, rest }) {
   await waitForInFlight(gid);
   await loadCompanyMaster();   // parseNoticeArgs 要靠客戶主檔才認得出公司
-  const { name, englishName: typed, city, company: typedCompany } = parseNoticeArgs(rest);
+  const args = parseNoticeArgs(rest);
+  let { name } = args;
+  const { englishName: typed, city, company: typedCompany } = args;
+
+  /*
+    中文名沒打、或打的名字記錄裡沒有班機，但英文名對得到記錄裡的某個人 → 就是他。
+    （中文名有打錯字的可能，護照英文名是機票上抄下來的，比較準）
+  */
+  let typedName = "";
+  if (typed) {
+    const st0 = getScheduleState(gid);
+    const hasRecord = name && [...st0.items.values()].some(x => x.person === name && FLIGHT_CATEGORIES.has(x.category));
+    if (!hasRecord) {
+      const found = await personByPassport(gid, st0.items, typed);
+      if (found && found !== name) {
+        if (name) typedName = name;
+        console.log(`📄 !通知書 用英文名找到人：${typed} → ${found}${name ? `（打的是 ${name}）` : ""}`);
+        name = found;
+      }
+    }
+  }
   if (!name) {
     return replyText(replyToken,
       "格式：!通知書 中文姓名 護照英文名\n例：!通知書 黎青松 LE THANH TUNG\n" +
@@ -8560,6 +8606,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
   }
   if (isFilledField(f.開票期限)) lines.push(`開票期限 ${f.開票期限}`);
   if (nameMismatch) lines.push(`⚠️ 機票上是「${nameMismatch}」，這份用你打的`);
+  if (typedName) lines.push(`⚠️ 你打的是「${typedName}」，記錄上是「${name}」（護照英文名一樣）`);
   if (isFilledField(f.接機時間)) lines.push(`接機 ${f.接機時間.trim()}`);
   if (isFilledField(f.機票費含接送)) lines.push(`機票+接送 NT$${f.機票費含接送.trim()}`);
 
@@ -8588,6 +8635,7 @@ async function handleNoticeCommand({ gid, replyToken, rest }) {
 
   // 卡片版：要注意的事集中在一個橘色框（跟彙整一樣）；文字版留著當通知預覽，也是組不出卡片時的備案
   const warn = [];
+  if (typedName) warn.push(`你打的是「${typedName}」，記錄上是「${name}」（護照英文名一樣），這份用記錄上的`);
   if (r.missing.length) warn.push(`抓不到：${r.missing.join("、")}`);
   if (nameMismatch) warn.push(`機票上是「${nameMismatch}」，這份用你打的`);
   for (const p of similar) {
